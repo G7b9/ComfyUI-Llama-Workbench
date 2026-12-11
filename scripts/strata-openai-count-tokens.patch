@@ -1,0 +1,76 @@
+Compatibility patch for Niko1221/Strata v0.2.29 (3f72fa282604d2405e00a73c928c5076bc0c0df0).
+The upstream source context below is distributed under the following license:
+
+MIT License
+
+Copyright (c) 2026 Niko1221 and the Strata contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+--- server.py
++++ server.py
+@@ -8506,6 +8506,8 @@
+                     self._anthropic(req)
+                 elif path == "/v1/messages/count_tokens":
+                     self._count_tokens(req)
++                elif path == "/v1/chat/completions/count_tokens":
++                    self._openai_count_tokens(req)
+                 elif path == "/v1/images/generations":
+                     self._images(req)
+                 else:
+@@ -8872,7 +8874,7 @@
+                              "truncated": False, "stop_type": "limit" if last["finish"] == "length" else "eos",
+                              "timings": timings})
+
+-        def _openai(self, req):
++        def _openai_prompt(self, req):
+             req = svc.with_shared(req, "openai")
+             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
+             messages, tools, kw = openai_to_messages(req)
+@@ -8884,6 +8886,30 @@
+             messages, validator = prepare_format(req.get("response_format"), messages, with_tools=bool(tools))
+             if validator is not None and req.get("strata_mcp"):
+                 raise ValueError("structured response_format with MCP is not supported")
++            return req, messages, tools, kw, force, validator
++
++        def _openai_count_tokens(self, req):
++            if req.get("model") not in (None, svc.model):
++                raise ValueError("model not found")
++            req, messages, tools, kw, force, validator = self._openai_prompt(req)
++            if tools or force or req.get("strata_mcp"):
++                raise ValueError("tool counting is not supported")
++            if images_of(messages):
++                # Native picture readers expand embeddings in the engine; the
++                # Python prompt length cannot verify their actual token budget.
++                if any((svc.hy4, svc.inkling, getattr(svc, "ling32", False), getattr(svc, "q4s", False))):
++                    raise ValueError("accurate token count unavailable for native image reader")
++                svc.load()
++                cancel = threading.Event()
++                self._watch_client(cancel)
++                ids, _, _ = svc.prepare(messages, tools, kw, 1, req=req, cancel=cancel)
++            else:
++                ids = svc.encode_prompt(messages, tools, kw, store=False)
++            self._json(200, {"model": svc.model, "input_tokens": len(ids),
++                             "context_size": svc.reported_ctx(), "reserved_tokens": CTX_SLACK})
++
++        def _openai(self, req):
++            req, messages, tools, kw, force, validator = self._openai_prompt(req)
+             svc.load()
+             limit_new = token_limit(req.get("max_completion_tokens"), "max_completion_tokens")
+             limit_old = token_limit(req.get("max_tokens"), "max_tokens")      # (both checked, whichever is used)

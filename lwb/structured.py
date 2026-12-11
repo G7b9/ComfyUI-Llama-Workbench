@@ -228,12 +228,18 @@ def prepare(payload, *, backend="unknown", keywords=(), binary_sha256=None):
     if fmt.get("type") != "json_schema":
         return wire, None
     original = fmt["json_schema"]["schema"]
+    if backend == "strata" and mode == "enforce":
+        raise StructuredOutputError("Strata does not support constrained decoding; explicitly select post_validate", backend=backend, capability="constrained_decoding")
     try:
         check_local_schema(original)
         if mode == "post_validate":
             # Explicitly syntax-only generation; no implicit text fallback. Keep
             # name/description/strict unchanged, and validate the original below.
             generated, notes = {}, []
+            if backend == "strata":
+                # Strata prompts for its wire schema and validates the generated object.
+                # Preserve the full caller schema in that prompt as well.
+                generated = deepcopy(original)
             strategy = "post_validate"
         else:
             if "propertyNames" in keywords:

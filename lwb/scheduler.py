@@ -26,7 +26,8 @@ import requests
 
 from .structured import (StructuredOutputError, check_local_schema, prepare, validate_response, walk, pointer)
 from .process import OWNED_SERVER, ServerLaunchConfig, ServerLaunchError, ServerStartupTimeout
-from .engines import EngineManager, ExecutionGate, NInferProfile, container_dead, fingerprint, gpu_clear
+from .engines import EngineManager, ExecutionGate, NInferProfile, container_dead, fingerprint, gpu_clear, GPUOccupied, gpu_occupants
+from .strata import StrataProfile, strata_dead
 
 NODE = "LlamaWorkbench_QueuedText"
 TERMINAL = {"completed", "failed", "cancelled", "result_unknown"}
@@ -71,7 +72,7 @@ def profile_digest_config(config):
     return value
 
 
-def validate_payload(payload):
+def validate_payload(payload, allow_media=False):
     if not isinstance(payload, dict):
         raise ValueError("body must be an object")
     allowed = {
@@ -95,6 +96,8 @@ def validate_payload(payload):
             raise ValueError("supported roles: system, user, assistant")
         content = message.get("content")
         if isinstance(content, list):
+            if allow_media and any(isinstance(p, dict) and p.get("type") == "image_url" for p in content):
+                continue
             if not content or any(
                 not isinstance(p, dict)
                 or set(p) != {"type", "text"}
@@ -107,6 +110,10 @@ def validate_payload(payload):
             raise ValueError("message content must be text or text parts")
         if "name" in message and not isinstance(message["name"], str):
             raise ValueError("message name must be a string")
+    if allow_media:
+        from .multimodal import has_media, ninfer_count_body
+        if has_media(messages):
+            ninfer_count_body(payload)
     temperature = payload.get("temperature", 0.7)
     if (
         isinstance(temperature, bool)
@@ -224,6 +231,9 @@ def load_profiles():
     for name, value in raw.items():
         if not isinstance(value, dict):
             raise ValueError("profile must be an object")
+        if value.get("engine") == "strata":
+            profiles[name] = StrataProfile(**value)
+            continue
         if value.get("engine") == "ninfer":
             profiles[name] = NInferProfile(**value)
             continue
@@ -289,6 +299,8 @@ def process_identity(pid):
 def definitely_dead(identity):
     if not identity:
         return False
+    if identity.get("kind") == "strata":
+        return strata_dead(identity)
     if identity.get("kind") == "docker":
         return container_dead(identity)
     boot = boot_id()
@@ -395,6 +407,10 @@ class Scheduler:
         self.engine = EngineManager(server)
         self.release_models = release_models or (lambda: None)
         self.idle_seconds = idle_seconds
+        self.gpu_wait_seconds = float(os.environ.get("LWB_GPU_WAIT_SECONDS", "0"))
+        if not math.isfinite(self.gpu_wait_seconds) or self.gpu_wait_seconds < 0:
+            raise ValueError("LWB_GPU_WAIT_SECONDS must be finite and nonnegative")
+        self.gpu_wait = None
         locks = {getattr(p, "switch_lock", "") for p in profiles.values()} - {""}
         if len(locks) > 1:
             raise ValueError("profiles must share one GPU switch_lock")
@@ -410,7 +426,9 @@ class Scheduler:
         self.reconcile()
 
     def reconcile(self):
-        with self.gpu:
+        if not self.gpu.acquire(blocking=False):
+            return {"blocked": self.blocked, "lease": self.journal.meta("lease")}
+        try:
             lease = self.journal.meta("lease")
             if self.lease_owner:
                 try:
@@ -429,20 +447,26 @@ class Scheduler:
             elif self.blocked:
                 self.gpu.pin()
             return {"blocked": self.blocked, "lease": self.journal.meta("lease")}
+        finally:
+            self.gpu.release()
 
-    def submit(self, owner, profile, payload, request_id=None):
-        validate_payload(payload)
+    def submit(self, owner, profile, payload, request_id=None, count_only=False):
         if profile not in self.profiles:
             raise ValueError("unknown administrator profile")
+        validate_payload(payload, allow_media=isinstance(self.profiles[profile], (NInferProfile, StrataProfile)))
         rid = str(uuid.uuid4()) if request_id is None else request_id
         if not isinstance(rid, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", rid):
             raise ValueError("invalid request_id")
+        key = [profile, profile_digest_config(self.profiles[profile]), payload]
+        if count_only:
+            key.append("count_tokens")
         digest = hashlib.sha256(
-            canonical([profile, profile_digest_config(self.profiles[profile]), payload]).encode()
+            canonical(key).encode()
         ).hexdigest()
-        full_digest = hashlib.sha256(
-            canonical([profile, asdict(self.profiles[profile]), payload]).encode()
-        ).hexdigest()
+        full_key = [profile, asdict(self.profiles[profile]), payload]
+        if count_only:
+            full_key.append("count_tokens")
+        full_digest = hashlib.sha256(canonical(full_key).encode()).hexdigest()
         with self.lock:
             record, created = self.journal.create(rid, owner, digest, (full_digest,))
             if not created:
@@ -458,7 +482,7 @@ class Scheduler:
             # once an image is waiting. Never monopolize the worker with a batch.
             with self.queue.mutex:
                 priority = max([0] + [item[0] + 1 for item in self.queue.queue])
-                self.journal.update(rid, state="queued", prompt_id="lwb-" + rid)
+                self.journal.update(rid, state="queued", prompt_id="lwb-" + rid, profile=profile, count_only=count_only)
                 try:
                     self.queue.put((priority, "lwb-" + rid, prompt, {}, ["1"], {}))
                 except Exception:
@@ -475,7 +499,7 @@ class Scheduler:
             if record["state"] in TERMINAL:
                 return record
             # A dequeued node checks the journal before starting, closing the race.
-            if record["state"] in {"accepted", "queued"}:
+            if record["state"] in {"accepted", "queued", "waiting_for_gpu"}:
                 self.queue.delete_queue_item(lambda item: item[1] == "lwb-" + rid)
                 self.payloads.pop(rid, None)
                 return self.journal.update(
@@ -562,9 +586,68 @@ class Scheduler:
 
         self.queue.get = fair_get
 
+    def wait_for_gpu(self, rid, prompt_id=None):
+        """Wait outside the gate, so API submissions and cancellation remain responsive."""
+        started = time.monotonic()
+        try:
+            while True:
+                if rid and self.journal.get(rid)["state"] in TERMINAL:
+                    return False
+                if self.blocked:
+                    raise ServerLaunchError("GPU lease quarantined")
+                if self.gpu.acquire(blocking=False):
+                    try:
+                        if self.gpu.filename and not self.lease_owner:
+                            self.release_models()
+                            gpu_clear()
+                    except GPUOccupied as exc:
+                        reason = str(exc)
+                        self.gpu.release()
+                    except BaseException:
+                        self.gpu.release()
+                        raise
+                    else:
+                        if rid:
+                            with self.lock:
+                                if self.journal.get(rid)["state"] in TERMINAL:
+                                    self.gpu.release()
+                                    return False
+                                self.journal.update(rid, state="queued", gpu_wait=None)
+                        return True
+                else:
+                    reason = "Shared GPU switch lock held by another process"
+                elapsed = time.monotonic() - started
+                self.gpu_wait = {"prompt_id": prompt_id, "reason": reason, "waiting_seconds": round(elapsed, 1),
+                                 "occupants": gpu_occupants()}
+                if rid:
+                    with self.lock:
+                        if self.journal.get(rid)["state"] in TERMINAL:
+                            return False
+                        self.journal.update(rid, state="waiting_for_gpu", gpu_wait=self.gpu_wait)
+                if self.gpu_wait_seconds and elapsed >= self.gpu_wait_seconds:
+                    if rid:
+                        with self.lock:
+                            if self.journal.get(rid)["state"] not in TERMINAL:
+                                self.payloads.pop(rid, None)
+                                self.journal.update(rid, state="failed", error={"kind": "gpu_wait_timeout", "message": reason})
+                    raise ServerLaunchError("GPU wait timeout: " + reason)
+                if not rid:
+                    try:
+                        from comfy.model_management import throw_exception_if_processing_interrupted
+                    except ImportError:
+                        pass
+                    else:
+                        throw_exception_if_processing_interrupted()
+                time.sleep(0.5)
+        finally:
+            self.gpu_wait = None
+
     def idle_release(self):
         # Called by a daemon; never stop an in-flight job or unknown execution.
-        if not self.lease_owner or self.blocked:
+        if self.blocked:
+            self.reconcile()
+            return
+        if not self.lease_owner:
             return
         if not self.gpu.acquire(blocking=False):
             return
@@ -579,11 +662,11 @@ class Scheduler:
             self.gpu.release()
 
     @staticmethod
-    def _json(session, base, path, body=None):
+    def _json(session, base, path, body=None, timeout=30):
         response = (
-            session.get(base + path, timeout=30)
+            session.get(base + path, timeout=timeout)
             if body is None
-            else session.post(base + path, json=body, timeout=30)
+            else session.post(base + path, json=body, timeout=timeout)
         )
         if not response.ok:
             raise CapabilityError(path, response)
@@ -591,7 +674,8 @@ class Scheduler:
 
     def infer(self, backend, payload, on_preflight=lambda info: None):
         prepared = []
-        info = self.preflight(backend, payload, prepared=prepared)
+        from .multimodal import has_media
+        info = self.preflight(backend, payload, multimodal=has_media(payload["messages"]), prepared=prepared)
         on_preflight(info)
         body = {k: v for k, v in prepared[0].items() if k != "input_tokens"}
         body.update(model=info["model_id"], stream=False)
@@ -602,13 +686,15 @@ class Scheduler:
         )
         return response, info
 
-    def preflight(self, backend, payload, multimodal=False, prepared=None):
+    def preflight(self, backend, payload, multimodal=False, prepared=None, count_only=False):
         session = backend._session  # trust_env=False, including SOCKS proxies
         base = backend.server_url
         models = self._json(session, base, "/v1/models")
         props = self._json(session, base, "/props")
         config = self.engine.config
         engine_name = props.get("backend") or getattr(config, "engine", "unknown")
+        if isinstance(config, StrataProfile):
+            engine_name = "strata"
         payload, structured = prepare(payload, backend=engine_name,
             keywords=getattr(config, "structured_output_keywords", ()),
             binary_sha256=getattr(config, "binary_sha256", None))
@@ -628,7 +714,21 @@ class Scheduler:
         if "response_format" in payload:
             # Some engines render the schema into the actual generation prompt.
             template_body["response_format"] = payload["response_format"]
-        if multimodal:
+        reserve = 0
+        if isinstance(config, StrataProfile):
+            if model_id != config.model_alias:
+                raise ValueError("Strata model identity differs from configured model")
+            if multimodal:
+                from .multimodal import ninfer_count_body
+                ninfer_count_body(payload)  # validate bounded local image inputs
+            count_body = {k: v for k, v in payload.items() if k != "input_tokens"}
+            count_body["model"] = model_id
+            counted = self._json(session, base, "/v1/chat/completions/count_tokens", count_body, timeout=backend.timeout_seconds)
+            count, reserve = counted.get("input_tokens"), counted.get("reserved_tokens")
+            if type(count) is not int or count < 0 or reserve != 8:
+                raise ValueError("invalid Strata token count or context reserve")
+            method = "Strata chat completions count_tokens"
+        elif multimodal:
             from .multimodal import ninfer_count_body
             if props.get("backend") != "ninfer" or not props.get("modalities", {}).get("vision"):
                 raise ValueError("Managed visual budget requires probed NInfer vision/count endpoint; use external Connection for unmeasured engines")
@@ -667,14 +767,16 @@ class Scheduler:
             method = "apply-template + tokenize"
         if "input_tokens" in payload and payload["input_tokens"] != count:
             raise ValueError(f"input_tokens assertion mismatch: server counted {count}")
-        if count + payload["max_tokens"] > actual_ctx:
+        if not count_only and count + payload["max_tokens"] + reserve > actual_ctx:
             raise ValueError(
-                f"context overflow: {count} input + {payload['max_tokens']} output > actual n_ctx {actual_ctx}; no truncation"
+                f"context overflow: {count} input + {payload['max_tokens']} output + {reserve} reserved > actual n_ctx {actual_ctx}; no truncation"
             )
         info = {
             "model_id": model_id,
             "n_ctx": actual_ctx,
             "input_tokens": count,
+            "reserved_tokens": reserve,
+            "available_output_tokens": max(0, actual_ctx - count - reserve),
             "token_counting": {"available": True, "method": method},
         }
         if structured:
@@ -716,7 +818,8 @@ class Scheduler:
                 backend = self.engine.start(config, wait_seconds=config.startup_timeout_seconds,
                     timeout_seconds=3600, lease_owner="workflow", retain_on_timeout=True,
                     validate_custom_options=True, on_identity=identity,
-                    on_spawn=lambda pid: identity(process_identity(pid) or {"pid": pid, "boot_id": boot_id()}))
+                    on_spawn=lambda pid: identity(process_identity(pid) or {"pid": pid, "boot_id": boot_id()}),
+                    **({"gate_fd": self.gpu.file.fileno()} if isinstance(config, StrataProfile) else {}))
                 identity(self.engine.identity(process_identity, boot_id))
                 body = {k: v for k, v in settings.items() if k in {
                     "temperature", "max_tokens", "top_p", "top_k", "min_p", "presence_penalty",
@@ -823,6 +926,7 @@ class Scheduler:
 
                 budget = gpu_budget()
                 self.journal.update(rid, gpu_budget=budget)
+                from .multimodal import has_media
                 backend = self.engine.start(
                     config,
                     wait_seconds=getattr(original_config, "startup_timeout_seconds", 600),
@@ -832,6 +936,7 @@ class Scheduler:
                     lease_owner=lease_owner,
                     on_spawn=spawned,
                     on_identity=identified,
+                    **({"gate_fd": self.gpu.file.fileno(), "count_only": bool(record.get("count_only")) and not has_media(payload["messages"])} if isinstance(config, StrataProfile) else {}),
                 )
                 pid = self.engine.status()["pid"]
                 identity = self.engine.identity(process_identity, boot_id)
@@ -857,6 +962,10 @@ class Scheduler:
                     self.journal.update(rid, model=info)
                     self.journal.meta("model", info)
 
+                if record.get("count_only"):
+                    info = self.preflight(backend, payload, multimodal=has_media(payload["messages"]), count_only=True)
+                    preflight(info)
+                    return self.journal.update(rid, state="completed", result=info, model=info)
                 response, info = self.infer(backend, payload, preflight)
                 # Raw response belongs only to the authenticated result endpoint,
                 # never to logs, ComfyUI history or websocket messages.
@@ -865,6 +974,8 @@ class Scheduler:
                 except ValueError:
                     raw = response.text
                 if not response.ok:
+                    if snapshot["engine"] == "strata" and isinstance(raw, dict) and isinstance(raw.get("error"), dict) and raw["error"].get("code") == "structured_output_failed":
+                        return self.journal.update(rid, state="failed", model=info, error={"kind": "structured_output", "stage": "output_validation", "backend": "strata", "body": raw, "message": raw["error"].get("message")})
                     return self.journal.update(
                         rid,
                         state="failed",
@@ -1017,6 +1128,17 @@ def guard_executor(scheduler, original):
         if len(jobs) == 1:
             rid = jobs[0].get("inputs", {}).get("request_id")
         try:
+            if hasattr(scheduler, "wait_for_gpu"):
+                if not scheduler.wait_for_gpu(rid, args[0] if args else kwargs.get("prompt_id")):
+                    executor.success = False
+                    executor.history_result = {"outputs": {}}
+                    executor.status_messages = [("execution_interrupted", {"prompt_id": args[0] if args else kwargs.get("prompt_id")})]
+                    return None
+                try:
+                    scheduler.before_graph(prompt)
+                    return original(executor, prompt, *args, **kwargs)
+                finally:
+                    scheduler.gpu.release()
             with scheduler.gpu:
                 scheduler.before_graph(prompt)
                 return original(executor, prompt, *args, **kwargs)
@@ -1040,7 +1162,7 @@ def guard_executor(scheduler, original):
             if rid:
                 try:
                     record = scheduler.journal.get(rid)
-                    if record["state"] == "queued":
+                    if record["state"] in {"queued", "waiting_for_gpu"}:
                         scheduler.payloads.pop(rid, None)
                         scheduler.journal.update(
                             rid, state="failed", error={"kind": "node_not_executed"}
@@ -1174,12 +1296,16 @@ def install():
                         "profile_details": {name: {
                             "engine": getattr(config, "engine", "llama.cpp"),
                             "logical_context": config.context_size,
+                            "reserved_tokens": 8 if isinstance(config, StrataProfile) else 0,
+                            "structured_output": {"constrained_decoding": not isinstance(config, StrataProfile), "post_validate": True},
+                            "vision": isinstance(config, (NInferProfile, StrataProfile)),
+                            "token_counting": True,
                             "config_fingerprint": fingerprint(EngineManager.prepare(config)),
                             "measurement_source": "administrator_configuration",
                         } for name, config in SCHEDULER.profiles.items()},
                         "worker_pid": os.getpid(),
                         "model": SCHEDULER.journal.meta("model"),
-                        "gpu": {"blocked": SCHEDULER.blocked},
+                        "gpu": {"blocked": SCHEDULER.blocked, "waiting": SCHEDULER.gpu_wait},
                         "policy": {
                             "max_text_batch_when_images_wait": 1,
                             "idle_seconds": SCHEDULER.idle_seconds,
@@ -1205,6 +1331,27 @@ def install():
         except (ValueError, TypeError) as exc:
             raise web.HTTPBadRequest(text=str(exc))
 
+    async def count_tokens(request):
+        import asyncio
+        try:
+            owner = authorize(request)
+            body = await request.json()
+            if not isinstance(body, dict) or set(body) - {"request_id", "profile", "payload"}:
+                raise ValueError("supported fields: request_id, profile, payload")
+            payload = dict(body["payload"])
+            payload.setdefault("max_tokens", 1)
+            record = SCHEDULER.submit(owner, body["profile"], payload, body.get("request_id"), count_only=True)
+            while record["state"] not in TERMINAL:
+                await asyncio.sleep(0.25)
+                record = SCHEDULER.journal.get(record["request_id"], owner)
+            if record["state"] == "completed":
+                return web.json_response(record["result"])
+            return web.json_response(record, status=409 if record["state"] == "result_unknown" else 400)
+        except PermissionError:
+            raise web.HTTPForbidden(text="authentication required")
+        except (ValueError, TypeError, KeyError) as exc:
+            raise web.HTTPBadRequest(text=str(exc))
+
     async def reconcile(request):
         try:
             authorize(request)
@@ -1219,6 +1366,7 @@ def install():
 
     instance.routes.get("/lwb/v1/status")(dispatch)
     instance.routes.post("/lwb/v1/requests")(dispatch)
+    instance.routes.post("/lwb/v1/count_tokens")(count_tokens)
     instance.routes.get("/lwb/v1/requests/{request_id}")(dispatch)
     instance.routes.post("/lwb/v1/requests/{request_id}/cancel")(dispatch)
     instance.routes.post("/lwb/v1/reconcile")(reconcile)

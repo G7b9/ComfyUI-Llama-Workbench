@@ -2,7 +2,8 @@
 
 Workbench keeps the native ComfyUI worker and `/lwb/v1/requests`. Administrator
 profiles select `engine: "llama.cpp"` (the default for old profiles) or
-`engine: "ninfer"`. NInfer weights must not be supplied to Start Server. The new
+`engine: "ninfer"`, or `engine: "strata"`. For Strata deployment and the
+common token-counting API see [Managed Strata](strata-managed.md). NInfer weights must not be supplied to Start Server. The new
 **Llama Workbench Managed Profile** node returns the existing backend socket to
 Chat, Skills, Prompt and Prompt Enhancer; it loads lazily when generation begins.
 Existing node IDs, sockets and return values remain unchanged. Connection remains
@@ -47,8 +48,8 @@ Workbench containers. Adopted containers are stopped but never removed.
 ## GPU execution and ownership
 
 Lock order is the Workbench RLock, then the shared deployment flock, then the
-engine operation. Flock acquisition is nonblocking: a launcher already switching
-makes the native graph fail safely without killing its worker. The flock remains
+engine operation. Flock acquisition is nonblocking. A launcher already switching puts the selected
+native graph into `waiting_for_gpu` while new jobs continue to queue. The flock remains
 held throughout a resident model lease and unknown results, across successive
 text jobs. Native graph execution keeps it through diffusion/video sampling.
 The old external launcher checks this same lock before its queue checks; there
@@ -71,7 +72,7 @@ containers and no privileged/device/capability options are offered.
 
 ## Requests, budget and recovery
 
-Both engines keep stable IDs, owner isolation, fair alternation with waiting
+All managed engines keep stable IDs, owner isolation, fair alternation with waiting
 native image graphs, same-profile reuse, idle release, raw response/usage/finish
 reasons and drain cancellation. Managed transport makes one generation submission
 and never drops template kwargs/schema constraints or switches endpoints to retry.
@@ -89,7 +90,8 @@ Text preflight reads `/v1/models` and `/props`, verifies the exact configured
 context, renders `/apply-template` with **both** original template kwargs and
 `response_format` after shared equivalent schema conversion, and counts `/tokenize`. NInfer injects structured schema text
 into its real prompt; omitting the format would undercount. Inputs plus explicit
-output reservation must fit; assertions must match. Requests remain text-only.
+output reservation must fit; assertions must match. The managed request API also accepts bounded local images for vision-enabled NInfer
+and Strata profiles.
 
 Managed NInfer visual Chat checks runtime vision capability, validates up to ten
 local base64 PNG/JPEG/WebP images (32 MiB combined, 4MP and 4096 edge per image),
@@ -121,31 +123,22 @@ an identity proved absent/exited; it never stops anything or reconstructs an
 unknown response. Preserve SQLite and inspect the original instance before
 administrator recovery. Do not delete the lease database to bypass quarantine.
 
-## Director compatibility and H3
+## Client integration and workflow nodes
 
-Keep the director provider origin at its existing 50003 value while queue mode
-is enabled: that value is the current client's compatibility gate. The selected
-Workbench `director-text` profile can point to any supported engine/actual port,
-including the managed deployment port. Thus existing clients need no business/UI
-patch. Change only the administrator mapping; existing IDs include the config
-fingerprint, so changing it makes conflicting resubmissions fail rather than
-silently run a different model. The director uses a global queue profile today.
+Clients can discover configured profiles and capabilities through
+`GET /lwb/v1/status` and select a profile for each queued request. Request
+identity checks include the configuration fingerprint, so conflicting
+resubmissions fail if the profile configuration changes.
 
-Workflow Chat is a separate chain: changing `director-text` does not rewrite its
-Start Server node. To opt in, copy a successful exported API workflow privately,
-replace its backend provider with Managed Profile, keep its existing Chat,
-settings, Skill and ordered image wiring, select a profile explicitly, and keep
-Chat's owned-release control enabled before downstream sampling. H3's existing
-reply validator must approve the final enhancement before video submission.
-Never guess custom-node mappings or overwrite a user's original export.
+To use a managed profile in an existing ComfyUI workflow, replace its backend
+provider with the Managed Profile node and select the profile explicitly. Keep
+its Chat, settings, Skill and ordered image wiring, and enable Chat's owned
+release before downstream image or video sampling. Preserve the original
+workflow export and use a positive output token reservation for managed Chat.
 
-The inspected director private queue profile had 163840 plus F16 mmproj although
-its README described text without a projector; its fallback runtime explicitly
-strips mmproj, whereas its queue profile did not. Retain that original file as
-historical/local configuration. Establish distinct reviewed text and visual
-profiles instead of silently replacing it or treating a text memory measurement
-as visual capacity. NInfer's reviewed deployment keeps embedded resident vision
-for all three profiles; that resource cost belongs in its measurements.
+Establish distinct reviewed text and visual profiles where their resource
+requirements differ. Measure visual capacity with the configured visual model
+and encoder present, including the resource cost of resident vision components.
 
 ## Executable acceptance and rollback
 
@@ -154,7 +147,7 @@ Run relevant tests first (`python -m pytest -q`). For real GPU evidence:
 ```sh
 python scripts/verify_engine_profiles.py --model-url http://127.0.0.1:18200 \
   --profile gsq --profile ud-q4-k-xl --profile uncensored-q5-k-m \
-  --profile llama-turbo --schema-dir /private/director-schemas \
+  --profile llama-turbo --schema-dir /private/client-schemas \
   --output /private/engine-matrix.json
 python scripts/verify_queue_api.py --profile gsq \
   --image-prompt /private/successful-image-api.json \
@@ -175,7 +168,7 @@ Use an explicitly coordinated streaming measurement for that metric.
 verifies the native worker generation and empty queue/journal lease, holds the
 same deployment flock, creates only its own instances and records first content
 SSE arrival. A pending/unknown request stops the run without replay or release.
-Keep exact director wire schemas and stronger full constraint schemas as separate
+Keep actual client wire schemas and stronger full constraint schemas as separate
 cases: a client that currently strips length constraints does not prove that the
 engine supports those constraints.
 

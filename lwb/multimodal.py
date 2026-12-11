@@ -1,4 +1,4 @@
-"""Bounded local image inputs for managed Chat, not the text requests API."""
+"""Bounded local image inputs for managed inference and token counting."""
 
 import base64
 from io import BytesIO
@@ -9,7 +9,7 @@ from PIL import Image
 
 def has_media(messages):
     return any(
-        isinstance(m.get("content"), list) and any(p.get("type") != "text" for p in m["content"])
+        isinstance(m.get("content"), list) and any(not isinstance(p, dict) or p.get("type") != "text" for p in m["content"])
         for m in messages
     )
 
@@ -32,7 +32,9 @@ def ninfer_count_body(payload):
         parts = [{"type": "text", "text": content}] if isinstance(content, str) else content
         translated = []
         for part in parts:
-            if part.get("type") == "text" and set(part) == {"type", "text"}:
+            if not isinstance(part, dict):
+                raise ValueError("invalid managed content part")
+            if part.get("type") == "text" and set(part) == {"type", "text"} and isinstance(part["text"], str):
                 translated.append({"type": "input_text", "text": part["text"]})
                 continue
             if part.get("type") != "image_url" or set(part) != {"type", "image_url"}:
@@ -41,7 +43,7 @@ def ninfer_count_body(payload):
             if not isinstance(image, dict) or set(image) - {"url", "detail"}:
                 raise ValueError("invalid image_url")
             uri = image.get("url", "")
-            if len(uri) > 24 * 1024 * 1024 or not uri.startswith(
+            if not isinstance(uri, str) or len(uri) > 24 * 1024 * 1024 or not uri.startswith(
                 ("data:image/png;base64,", "data:image/jpeg;base64,", "data:image/webp;base64,")
             ):
                 raise ValueError("managed images require bounded PNG/JPEG/WebP base64 data URIs")

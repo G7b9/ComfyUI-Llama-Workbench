@@ -67,7 +67,7 @@
     "model_alias": "deployment-compatible-alias",
     "binary_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
   },
-  "director-text": {
+  "client-text": {
     "engine": "ninfer",
     "model_path": "/models/gsq/replace-me.ninfer",
     "model_sha256": "0000000000000000000000000000000000000000000000000000000000000000",

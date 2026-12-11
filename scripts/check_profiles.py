@@ -12,7 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from lwb.process import OwnedServer, _resolve_binary  # noqa: E402
 from lwb.scheduler import load_profiles  # noqa: E402
-from lwb.engines import NInferProfile, digest_file  # noqa: E402
+from lwb.engines import NInferProfile, digest_file
+from lwb.strata import StrataProfile  # noqa: E402
 
 
 def main():
@@ -29,6 +30,9 @@ def main():
         profiles = load_profiles()
         for profile in profiles.values():
             if args.check_build:
+                if isinstance(profile, StrataProfile):
+                    profile.validate_artifacts()
+                    continue
                 if isinstance(profile, NInferProfile):
                     if digest_file(Path(profile.runtime_directory) / "ninfer-serve") != profile.binary_sha256:
                         raise ValueError("NInfer binary hash differs")

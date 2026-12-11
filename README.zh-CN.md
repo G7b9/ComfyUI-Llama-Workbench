@@ -380,9 +380,9 @@ Skill 状态解析。测试不需要 ComfyUI、模型或 GPU。
 详见 [API 文档](docs/queue-api.md) 和可导入的 [Postman 集合](examples/api/queue-api.postman_collection.json)。
 文本推理需要通过此 API 提交，才能参与完整推理周期的 GPU 租约。
 
-## 受管 NInfer 与 turbo
+## 受管推理引擎
 
-管理员 profile 可选择 NInfer Docker 或 llama.cpp，继续共用原生队列与 Chat/Skill 后端。新增 Managed Profile 节点无需把 `.ninfer` 填入 GGUF 启动节点。所有权、GPU 交接、视觉预算、导演台兼容与验收见[受管引擎文档](docs/managed-engines.md)。
+管理员 profile 可选择 NInfer Docker、llama.cpp 或 Strata，继续共用原生队列与 Chat/Skill 后端。Managed Profile 节点按所选档案加载模型。所有权、GPU 交接、视觉预算与验收见[受管引擎文档](docs/managed-engines.md)。
 
 ## 结构化输出兼容
 

@@ -259,6 +259,25 @@ def container_dead(identity):
         return False
 
 
+def gpu_occupants():
+    try:
+        result = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,process_name,used_gpu_memory", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5)
+        if result.returncode:
+            return []
+        occupants = []
+        for line in result.stdout.strip().splitlines():
+            pid, name, used = (part.strip() for part in line.split(",", 2))
+            if int(pid) != os.getpid() or int(used) > 2048:
+                occupants.append({"pid": int(pid), "process": Path(name).name, "used_mib": int(used)})
+        return occupants
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+
+
+class GPUOccupied(ServerLaunchError):
+    pass
+
+
 def gpu_clear(allowed_pid=None):
     """Reject unknown compute occupants; allow only ComfyUI's bounded CUDA context."""
     result = subprocess.run(
@@ -272,15 +291,17 @@ def gpu_clear(allowed_pid=None):
     for line in result.stdout.strip().splitlines():
         pid, used = [int(value.strip()) for value in line.split(",")]
         if pid != (allowed_pid or os.getpid()) or used > 2048:
-            raise ServerLaunchError("GPU contains unconfirmed or unreleased compute allocation")
+            raise GPUOccupied(f"GPU compute allocation: PID {pid}, {used} MiB")
     result = subprocess.run(
         ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
         capture_output=True,
         text=True,
         timeout=20,
     )
-    if result.returncode or any(int(v) > 2048 for v in result.stdout.strip().splitlines()):
-        raise ServerLaunchError("GPU memory handoff incomplete; refusing model load")
+    if result.returncode:
+        raise ServerLaunchError("GPU memory occupancy unavailable")
+    if any(int(v) > 2048 for v in result.stdout.strip().splitlines()):
+        raise GPUOccupied("GPU memory handoff incomplete: " + result.stdout.strip() + " MiB")
 
 
 class NInferDocker:
@@ -541,6 +562,8 @@ class EngineManager:
     def __init__(self, llama):
         self.llama = llama
         self.ninfer = NInferDocker()
+        from .strata import StrataService
+        self.strata = StrataService()
         self.current = llama
         self.config = None
 
@@ -578,7 +601,8 @@ class EngineManager:
 
     @staticmethod
     def prepare(config):
-        if isinstance(config, NInferProfile):
+        from .strata import StrataProfile
+        if isinstance(config, (NInferProfile, StrataProfile)):
             return config
         alias = getattr(config, "model_alias", "")
         return replace(
@@ -589,6 +613,9 @@ class EngineManager:
         )
 
     def adapter(self, config):
+        from .strata import StrataProfile
+        if isinstance(config, StrataProfile):
+            return self.strata
         return self.ninfer if isinstance(config, NInferProfile) else self.llama
 
     def is_running_for(self, config):
@@ -624,8 +651,8 @@ class EngineManager:
         return result
 
     def identity(self, process_identity, boot_id):
-        if self.current is self.ninfer:
-            return self.ninfer.identity()
+        if self.current is not self.llama:
+            return self.current.identity()
         pid = self.current.status()["pid"]
         return process_identity(pid) or {"pid": pid, "boot_id": boot_id()}
 
@@ -639,6 +666,10 @@ class EngineManager:
             "weight_identity": {
                 "filename": Path(config.model_path).name,
                 "sha256": getattr(config, "model_sha256", None) or None,
+            } if getattr(config, "engine", "llama.cpp") != "strata" else {
+                "model_alias": config.model_alias, "sha256": None,
+                "manifest_filename": Path(config.config_path).name,
+                "manifest_sha256": config.config_sha256,
             },
             "binary_identity": {"sha256": getattr(config, "binary_sha256", None) or None},
             "instance": identity,
@@ -651,6 +682,8 @@ class EngineManager:
         # still quarantined across worker restart, not inferred from this flag.
         if self.current is self.ninfer:
             return self.ninfer.cid is None
+        if self.current is self.strata:
+            return self.strata.unit is None
         return self.current.status().get("pid") is None
 
     def __getattr__(self, name):

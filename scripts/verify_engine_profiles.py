@@ -1,6 +1,6 @@
 """Real native-worker profile acceptance; private reports, one submission per ID.
 
-Requires configured ComfyUI and optional administrator-exported director schemas.
+Requires configured ComfyUI and optional administrator-exported client schemas.
 No service stopping, retries, context changes, launcher calls or failure injection.
 """
 
@@ -297,7 +297,7 @@ def main():
                         )
                     submit(
                         profile,
-                        "director-schema-" + file.stem,
+                        "client-schema-" + file.stem,
                         payload(
                             instruction,
                             supplied,

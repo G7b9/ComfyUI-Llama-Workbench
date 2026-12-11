@@ -148,7 +148,7 @@ not Workbench's Draft202012Validator rejecting a standard keyword:
 - Repository submission validates schema syntax, then the native queue worker
   renders `/apply-template`, counts `/tokenize`, submits one chat completion and
   journals the response. Previously the last step did not validate the content.
-- The inspected private `director-text` profile selects NInfer and pins executable
+- The inspected NInfer profile pins executable
   SHA256 `a72443e4647d81d2f69b22d4a2b07561d320af6a0231d88ca6ae83aee1011ee8`.
 - Local NInfer source checkout `8319e8f512477d0cfdef89e16c17c1ba9f9bc7b3`
   (`iamwavecut/ninfer-all`, under deployment checkout
