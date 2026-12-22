@@ -13,13 +13,15 @@ Workbench 继续运行在 ComfyUI 插件内。受管服务的启动、推理、�
 | `POST /lwb/v1/profiles/{profile_id}/unload` | 释放受管实例 | 管理令牌 |
 | `GET /lwb/v1/operations/{operation_id}` | 查询生命周期操作进度与结果 | 管理令牌 |
 
-现有 API 权限来自 `LWB_API_TOKEN` 或 `LWB_API_TOKENS_JSON`。两者均未配置时使用现有的回环连接规则。生命周期 API 另需在 Workbench 服务端配置 `LWB_ADMIN_TOKEN`，请求使用 `Authorization: Bearer <管理令牌>`，无令牌和带 `Origin` 的请求返回 `403`。管理令牌不授予推理权限。旧有 ComfyUI 生命周期节点继续遵循 `LWB_RESTRICT_LIFECYCLE`。
+现有 API 权限来自 `LWB_API_TOKEN` 或 `LWB_API_TOKENS_JSON`。两者均未配置时使用现有的回环连接规则。生命周期 API 另需在 Workbench 服务端配置 `LWB_ADMIN_TOKEN`，请求使用 `Authorization: Bearer <管理令牌>`，无令牌和带 `Origin` 的请求返回 `403`。在 POSIX 上也可将令牌保存为 `${XDG_CONFIG_HOME:-$HOME/.config}/comfyui-llama-workbench/admin-token`。文件须由 ComfyUI 运行用户持有、权限为 `0600` 或更严格，并包含单行 ASCII 令牌。环境变量优先。管理令牌不授予推理权限。旧有 ComfyUI 生命周期节点继续遵循 `LWB_RESTRICT_LIFECYCLE`。
 
 ## 目录、运行状态与能力
 
 `/status` 保留 `profiles`（ID 列表）、`profile_details`（按 ID 索引）、`model`、`gpu` 和 `policy`，新增 `api_version: "1"` 和 `runtime`。`model_scope: "last_successful_preflight"` 表示 `model` 是经过过滤的最近成功预检记录，可用于诊断模型和上下文。判断当前驻留使用 `runtime.resident_profile` 或档案的 `resident`。
 
-目录来自管理员安装的 `LWB_PROFILES_FILE`，包含 `id`、`display_name`、`engine`、`protocol`、`model_alias`、`logical_context` 和 `config_fingerprint`。应用应按 `id` 保存用户选择。`configured` 表示已读取配置，`registered` 表示该配置通过注册校验。`schedulable` 表示调度器当前可接收该档案，实际启动和推理还需通过资源、端口、模型身份等运行检查。应用可以缓存 `config_fingerprint` 作为能力描述的版本，并在指纹变化时重新读取档案。
+`/status.version` 在 ComfyUI 注册插件时采集 `api_version`、`plugin_version`、完整的 `git_revision`、`build`（`local` 或 `exported`）和 `working_tree_dirty`。`working_tree_dirty` 检查 Git 跟踪文件。导出部署可以用 `LWB_BUILD_REVISION` 提供完整 Git 修订号。无法确认的版本、修订或工作树状态返回 `null`。部署后用该快照核对当前运行进程加载的版本。
+
+目录来自管理员安装的 `LWB_PROFILES_FILE`，包含 `id`、`display_name`、`engine`、`protocol`、`model_alias`、`logical_context` 和 `config_fingerprint`。应用应按 `id` 保存用户选择。`configured` 表示已读取配置，`registered` 表示该配置通过注册校验。`schedulable` 表示调度器当前可接收该档案，实际启动和推理还需通过资源、端口、模型身份等运行检查。应用可以缓存 `config_fingerprint` 作为能力描述的版本，并在指纹变化时重新读取档案。`/count_tokens` 可传入同名字段拒绝配置漂移，并可用 `wait: false` 获取异步请求记录。
 
 | 状态字段 | 含义 |
 | --- | --- |
@@ -64,6 +66,8 @@ Workbench 继续运行在 ComfyUI 插件内。受管服务的启动、推理、�
 ## 注册通用脚本与外部服务
 
 旧 JSON 仍可按 `{"profile-id": {…}}` 平铺。需要服务注册表时，改为 `services` 与 `profiles` 容器，原 llama.cpp、NInfer、Strata 的档案值可以原样放进 `profiles`。示例中的路径、端口与令牌变量名需要由部署管理员设置。
+
+可从 [服务配置模板](../examples/api/service-profiles.json) 开始，运行 `python scripts/check_profiles.py <profiles.json>` 离线校验。`--check-build --check-bind` 额外检查脚本权限、工作目录、pidfd 和监听地址。`--probe-service <profile_id>` 可重复指定，用于检查已运行端点的模型别名、上下文和已配置的计数能力。
 
 ```json
 {
@@ -123,6 +127,20 @@ Workbench 继续运行在 ComfyUI 插件内。受管服务的启动、推理、�
 ## ComfyUI 与现有部署
 
 `Llama Workbench Managed Profile` 继续保存稳定的档案 ID，既有工作流可直接加载。选择器提示来自注册目录，显示引擎、配置上下文和 ComfyUI 获取节点定义时的状态快照。工作流连接对象也受同一个调度器管理。纯客户端图可复用匹配的预加载实例，包含其他节点的图遵循现有资源交接规则。
+
+## 重复运行验收
+
+在空闲的 ComfyUI 测试窗口设置独立的 `LWB_API_TOKEN` 和 `LWB_ADMIN_TOKEN` 后运行下列命令。参数中的档案 ID、API 图与报告路径由部署方提供。
+
+```sh
+python scripts/verify_workbench_runtime.py \
+  --strata-short SHORT_PROFILE --ninfer NINFER_PROFILE \
+  --llama LLAMA_PROFILE --strata-long LONG_PROFILE \
+  --image-prompt IMAGE_API_GRAPH.json --long-input-tokens 262144 \
+  --sample-local-gpu --output PRIVATE_REPORT.json
+```
+
+`--lifecycle-only` 只运行短档案的生命周期与推理检查，`--external-profile` 验证外部档案的卸载被拒绝。`--sample-local-gpu` 适用于 ComfyUI 所在主机。私有报告记录请求 ID、状态、操作耗时和采样显存，可用于确认中断或超时的实际结果。
 
 ## 本轮实现与验证记录
 

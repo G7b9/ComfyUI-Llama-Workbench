@@ -187,6 +187,37 @@ def test_request_cannot_override_captured_server_policy(monkeypatch, path):
         asyncio.run(middleware(req, AsyncMock()))
 
 
+def test_management_token_file_permissions_and_environment_precedence(tmp_path, monkeypatch):
+    import os
+    from lwb.scheduler import authorize_management
+
+    if os.name != "posix":
+        pytest.skip("Management token files use POSIX permissions")
+    monkeypatch.delenv("LWB_ADMIN_TOKEN", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    path = tmp_path / "comfyui-llama-workbench" / "admin-token"
+    path.parent.mkdir()
+    path.write_text("fixture-admin-token\n")
+    req = request("/lwb/v1/profiles/test/load", headers={"Authorization": "Bearer fixture-admin-token"})
+    path.chmod(0o644)
+    with pytest.raises(PermissionError):
+        authorize_management(req)
+    path.chmod(0o600)
+    assert authorize_management(req) == "management"
+    renamed = path.with_name("other-token-file")
+    path.rename(renamed)
+    path.symlink_to(renamed)
+    with pytest.raises(PermissionError):
+        authorize_management(req)
+    path.unlink()
+    renamed.rename(path)
+    monkeypatch.setenv("LWB_ADMIN_TOKEN", "fixture-env-token")
+    with pytest.raises(PermissionError):
+        authorize_management(req)
+    env_req = request("/lwb/v1/profiles/test/load", headers={"Authorization": "Bearer fixture-env-token"})
+    assert authorize_management(env_req) == "management"
+
+
 def test_default_mode_does_not_override_comfy_denial():
     async def deny(req):
         raise web.HTTPForbidden(text="ComfyUI access denied")

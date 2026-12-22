@@ -6,6 +6,7 @@ import re
 
 from .engines import EngineManager, NInferProfile, fingerprint
 from .strata import StrataProfile
+from .version import API_VERSION, build_version
 
 
 def capabilities(config):
@@ -134,6 +135,7 @@ def _public_gpu_wait(wait):
 class Catalog:
     def __init__(self, scheduler):
         self.scheduler = scheduler
+        self._version = build_version()
         self.entries = {}
         for name, config in scheduler.profiles.items():
             policy = capabilities(config)
@@ -182,7 +184,8 @@ class Catalog:
         scheduler = self.scheduler
         runtime = scheduler.runtime_snapshot()
         return {
-            "api_version": "1",
+            "api_version": API_VERSION,
+            "version": self._version.copy(),
             "profiles": list(self.entries),
             "profile_details": {item["id"]: item for item in self.profiles(runtime)},
             "worker_pid": os.getpid(),

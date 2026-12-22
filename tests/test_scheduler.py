@@ -596,6 +596,21 @@ def test_http_routes_submit_query_cancel_and_enforce_auth(tmp_path, monkeypatch,
             response = await client.post("/lwb/v1/requests/http-1/cancel", headers=headers)
             assert (await response.json())["state"] == "cancelled"
             assert not instance.prompt_queue.queue
+            count_body = {**body, "request_id": "count-1", "wait": False}
+            r = await client.post("/lwb/v1/count_tokens", json=count_body, headers=headers)
+            assert r.status == 202 and (await r.json())["count_only"] is True
+            assert len(instance.prompt_queue.queue) == 1
+            r = await client.post("/lwb/v1/count_tokens", json=count_body, headers=headers)
+            assert r.status == 202 and len(instance.prompt_queue.queue) == 1
+            r = await client.post("/lwb/v1/count_tokens", json={**count_body, "cancel": True}, headers=headers)
+            assert (await r.json())["state"] == "cancelled" and not instance.prompt_queue.queue
+            unseen = {**count_body, "request_id": "count-before-submit"}
+            r = await client.post("/lwb/v1/count_tokens", json={**unseen, "cancel": True}, headers=headers)
+            assert r.status == 202 and (await r.json())["state"] == "cancelled"
+            r = await client.post("/lwb/v1/count_tokens", json=unseen, headers=headers)
+            assert (await r.json())["state"] == "cancelled" and not instance.prompt_queue.queue
+            r = await client.post("/lwb/v1/count_tokens", json={**count_body, "request_id": "mismatch", "config_fingerprint": "wrong"}, headers=headers)
+            assert r.status == 400
             response = await client.get("/lwb/v1/requests/missing", headers=headers)
             assert response.status == 404
             response = await client.post(

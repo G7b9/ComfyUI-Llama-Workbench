@@ -107,6 +107,77 @@ def test_cancelled_wait_initializes_native_executor_history():
     executor = SimpleNamespace()
     run = guard_executor(scheduler, lambda *_: pytest.fail("cancelled graph executed"))
     run(executor, {"1": {"class_type": "KSampler"}}, "prompt-id")
-    assert executor.history_result == {"outputs": {}}
+    assert executor.history_result == {"outputs": {}, "meta": {}}
     assert executor.success is False
     assert executor.status_messages[0][0] == "execution_interrupted"
+
+
+def test_native_gpu_interrupt_leaves_worker_usable(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace, ModuleType
+    from lwb.scheduler import guard_executor
+
+    class InterruptProcessingException(BaseException):
+        pass
+
+    comfy = ModuleType("comfy")
+    model_management = ModuleType("comfy.model_management")
+    model_management.InterruptProcessingException = InterruptProcessingException
+    cancelled = threading.Event()
+
+    def interrupt():
+        if cancelled.is_set():
+            raise InterruptProcessingException()
+
+    model_management.throw_exception_if_processing_interrupted = interrupt
+    monkeypatch.setitem(sys.modules, "comfy", comfy)
+    monkeypatch.setitem(sys.modules, "comfy.model_management", model_management)
+    p = profile(tmp_path)
+    scheduler = Scheduler(Journal(tmp_path / "interrupt-db"), {"model": p})
+    executor = SimpleNamespace(server=SimpleNamespace(client_id=None, last_node_id="old"))
+    events = []
+    executor.add_message = lambda event, data, broadcast: (
+        events.append((event, data, broadcast)),
+        executor.status_messages.append((event, data)),
+    )
+    guarded = guard_executor(scheduler, lambda *args: events.append("executed"))
+    with Path(p.switch_lock).open("a") as external:
+        fcntl.flock(external, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        monkeypatch.setattr("lwb.scheduler.gpu_occupants", lambda: [])
+        worker = threading.Thread(
+            target=guarded,
+            args=(executor, {"1": {"class_type": "KSampler"}}, "media", {"client_id": "client"}),
+        )
+        worker.start()
+        deadline = time.monotonic() + 3
+        while scheduler.gpu_wait is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert scheduler.gpu_wait is not None
+        cancelled.set()
+        worker.join(3)
+        assert not worker.is_alive()
+    assert scheduler.gpu_wait is None and scheduler.gpu.depth == 0
+    assert executor.history_result == {"outputs": {}, "meta": {}}
+    assert not executor.success and events[0][0] == "execution_interrupted" and events[0][2]
+    monkeypatch.setattr(model_management, "throw_exception_if_processing_interrupted", lambda: None)
+    monkeypatch.setattr("lwb.scheduler.gpu_clear", lambda: None)
+    guarded(executor, {"1": {"class_type": "KSampler"}}, "next")
+    assert events[-1] == "executed"
+
+    # A targeted interruption may arrive while the previous engine is stopping.
+    cancelled.clear()
+    with monkeypatch.context() as context:
+        context.setattr(model_management, "throw_exception_if_processing_interrupted", interrupt)
+        context.setattr(scheduler, "before_graph", lambda _: cancelled.set())
+        guarded(executor, {"1": {"class_type": "KSampler"}}, "handoff")
+    assert events[-1][0] == "execution_interrupted"
+    assert events[-1][1]["prompt_id"] == "handoff" and scheduler.gpu.depth == 0
+
+    def system_interrupt():
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(
+        model_management, "throw_exception_if_processing_interrupted", system_interrupt
+    )
+    with pytest.raises(KeyboardInterrupt):
+        guarded(executor, {"1": {"class_type": "KSampler"}}, "system")

@@ -1,0 +1,34 @@
+{
+  "services": {
+    "local-script": {
+      "runtime": "script",
+      "protocol": "openai",
+      "base_url": "http://127.0.0.1:19001/v1",
+      "working_directory": "/opt/example-llm",
+      "start_script": "/opt/example-llm/start.sh",
+      "stop_script": "/opt/example-llm/stop.sh",
+      "switch_lock": "/opt/example-llm/gpu-switch.lock",
+      "startup_timeout": 300,
+      "shutdown_timeout": 30
+    },
+    "remote-openai": {
+      "runtime": "external",
+      "protocol": "openai",
+      "base_url": "https://models.example.invalid/v1",
+      "resource_group": "remote",
+      "api_key_env": "EXAMPLE_MODEL_API_KEY"
+    }
+  },
+  "profiles": {
+    "local-model": {
+      "service": "local-script",
+      "model_alias": "local-model",
+      "context_size": 8192
+    },
+    "remote-model": {
+      "service": "remote-openai",
+      "model_alias": "org/model",
+      "context_size": 32768
+    }
+  }
+}

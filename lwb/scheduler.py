@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import stat
 import threading
 import time
 import uuid
@@ -28,7 +29,7 @@ import requests
 from .backend import ServerBackend
 from .structured import (StructuredOutputError, check_local_schema, prepare, validate_response, walk, pointer)
 from .process import OWNED_SERVER, ServerLaunchConfig, ServerLaunchError, ServerStartupTimeout, process_identity, process_observation
-from .engines import EngineManager, ExecutionGate, NInferProfile, container_dead, gpu_clear, GPUOccupied, gpu_occupants, verify_model_metadata
+from .engines import EngineManager, ExecutionGate, NInferProfile, container_dead, fingerprint, gpu_clear, GPUOccupied, gpu_occupants, verify_model_metadata
 from .strata import StrataProfile, strata_dead
 from .services import ServiceProfile, parse_service_profiles, probe_model, script_observation
 
@@ -398,6 +399,14 @@ class Journal:
                     )
 
 
+def check_native_interrupt():
+    try:
+        from comfy.model_management import throw_exception_if_processing_interrupted
+    except ImportError:
+        return
+    throw_exception_if_processing_interrupted()
+
+
 class Scheduler:
     def __init__(
         self, journal, profiles, server=OWNED_SERVER, release_models=None, idle_seconds=30
@@ -540,10 +549,13 @@ class Scheduler:
         finally:
             self.gpu.release()
 
-    def submit(self, owner, profile, payload, request_id=None, count_only=False):
+    def submit(self, owner, profile, payload, request_id=None, count_only=False,
+               cancel_before_enqueue=False, expected_fingerprint=None):
         if profile not in self.profiles:
             raise ValueError("unknown administrator profile")
         config = self.profiles[profile]
+        if expected_fingerprint is not None and fingerprint(EngineManager.prepare(config)) != expected_fingerprint:
+            raise ValueError("profile configuration differs from the expected fingerprint")
         validate_payload(payload, allow_media=isinstance(config, (NInferProfile, StrataProfile))
                          or (isinstance(config, ServiceProfile) and config.vision is True))
         rid = str(uuid.uuid4()) if request_id is None else request_id
@@ -559,10 +571,14 @@ class Scheduler:
         if count_only:
             full_key.append("count_tokens")
         full_digest = hashlib.sha256(canonical(full_key).encode()).hexdigest()
+        initial = {"profile": profile, "count_only": count_only}
+        if cancel_before_enqueue:
+            initial.update(state="cancelled", cancellation="before_enqueue", cancel_requested=True)
         with self.lock:
-            record, created = self.journal.create(rid, owner, digest, (full_digest,),
-                                                  initial={"profile": profile, "count_only": count_only})
+            record, created = self.journal.create(rid, owner, digest, (full_digest,), initial=initial)
             if not created:
+                return self.cancel(owner, rid) if cancel_before_enqueue else record
+            if cancel_before_enqueue:
                 return record
             if self.blocked and getattr(config, "resource_group", None) != "remote":
                 return self.journal.update(rid, state="failed", profile=profile, count_only=count_only, error={"kind": "gpu_quarantined"})
@@ -592,7 +608,8 @@ class Scheduler:
                 return record
             # A dequeued node checks the journal before starting, closing the race.
             if record["state"] in {"accepted", "queued", "waiting_for_gpu"}:
-                self.queue.delete_queue_item(lambda item: item[1] == "lwb-" + rid)
+                if self.queue is not None:
+                    self.queue.delete_queue_item(lambda item: item[1] == "lwb-" + rid)
                 self.payloads.pop(rid, None)
                 return self.journal.update(
                     rid, state="cancelled", cancellation="queue", cancel_requested=True
@@ -794,6 +811,8 @@ class Scheduler:
             while True:
                 if rid and self.journal.get(rid)["state"] in terminal:
                     return False
+                if not rid:
+                    check_native_interrupt()
                 if self.blocked:
                     raise ServerLaunchError("GPU lease quarantined")
                 if self.gpu.acquire(blocking=False):
@@ -801,6 +820,8 @@ class Scheduler:
                         if self.gpu.filename and not self.lease_owner and not external and operation != "unload":
                             self.release_models()
                             gpu_clear()
+                        if not rid:
+                            check_native_interrupt()
                     except GPUOccupied as exc:
                         reason = str(exc)
                         self.gpu.release()
@@ -834,13 +855,6 @@ class Scheduler:
                                 self.payloads.pop(rid, None)
                                 self.journal.update(rid, state="failed", error={"kind": "gpu_wait_timeout", "message": reason})
                     raise ServerLaunchError("GPU wait timeout: " + reason)
-                if not rid:
-                    try:
-                        from comfy.model_management import throw_exception_if_processing_interrupted
-                    except ImportError:
-                        pass
-                    else:
-                        throw_exception_if_processing_interrupted()
                 time.sleep(0.5)
         finally:
             self.gpu_wait = None
@@ -1414,16 +1428,58 @@ def authorize(request, allow_local_ui=False):
     return "local"
 
 
-def authorize_management(request):
+def management_token():
     token = os.environ.get("LWB_ADMIN_TOKEN", "")
+    if token or os.name != "posix":
+        return token
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    token_file = config / "comfyui-llama-workbench" / "admin-token"
+    try:
+        fd = os.open(token_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                return ""
+            value = stream.read(513)
+        if len(value) <= 512:
+            token = value.decode("ascii").strip()
+            if token and all(33 <= ord(character) <= 126 for character in token):
+                return token
+    except (OSError, UnicodeError):
+        pass
+    return ""
+
+
+def authorize_management(request):
+    if request.headers.get("Origin"):
+        raise PermissionError("service management token required")
+    token = management_token()
     supplied = request.headers.get("Authorization", "")
-    if (request.headers.get("Origin") or not token
-            or not secrets.compare_digest(supplied.encode(), ("Bearer " + token).encode())):
+    if not token or not secrets.compare_digest(supplied.encode(), ("Bearer " + token).encode()):
         raise PermissionError("service management token required")
     return "management"
 
 
+def interrupted_history(executor, prompt_id, extra_data):
+    executor.success = False
+    executor.history_result = {"outputs": {}, "meta": {}}
+    executor.status_messages = []
+    if hasattr(executor, "server"):
+        executor.server.client_id = (extra_data or {}).get("client_id")
+        executor.server.last_node_id = None
+    message = {"prompt_id": prompt_id, "node_id": None, "node_type": None, "executed": []}
+    if callable(getattr(executor, "add_message", None)):
+        executor.add_message("execution_interrupted", message, broadcast=True)
+    else:
+        executor.status_messages.append(("execution_interrupted", message))
+
+
 def guard_executor(scheduler, original):
+    try:
+        from comfy.model_management import InterruptProcessingException
+    except ImportError:
+        InterruptProcessingException = ()
+
     def guarded(executor, prompt, *args, **kwargs):
         rid = None
         jobs = [n for n in prompt.values() if n.get("class_type") == NODE]
@@ -1435,18 +1491,23 @@ def guard_executor(scheduler, original):
                     return original(executor, prompt, *args, **kwargs)
             if hasattr(scheduler, "wait_for_gpu"):
                 if not scheduler.wait_for_gpu(rid, args[0] if args else kwargs.get("prompt_id")):
-                    executor.success = False
-                    executor.history_result = {"outputs": {}}
-                    executor.status_messages = [("execution_interrupted", {"prompt_id": args[0] if args else kwargs.get("prompt_id")})]
+                    interrupted_history(executor, args[0] if args else kwargs.get("prompt_id"),
+                                        args[1] if len(args) > 1 else kwargs.get("extra_data", {}))
                     return None
                 try:
                     scheduler.before_graph(prompt)
+                    if not rid:
+                        check_native_interrupt()
                     return original(executor, prompt, *args, **kwargs)
                 finally:
                     scheduler.gpu.release()
             with scheduler.gpu:
                 scheduler.before_graph(prompt)
                 return original(executor, prompt, *args, **kwargs)
+        except InterruptProcessingException:
+            interrupted_history(executor, args[0] if args else kwargs.get("prompt_id"),
+                                args[1] if len(args) > 1 else kwargs.get("extra_data", {}))
+            return None
         except Exception:
             # A native prompt worker may not catch exceptions from execute.
             # Report a failed graph without killing the worker or leaking data.
@@ -1624,11 +1685,19 @@ def install():
         try:
             owner = authorize(request)
             body = await request.json()
-            if not isinstance(body, dict) or set(body) - {"request_id", "profile", "payload"}:
-                raise ValueError("supported fields: request_id, profile, payload")
-            payload = dict(body["payload"])
+            if not isinstance(body, dict) or set(body) - {"request_id", "profile", "payload", "wait", "cancel", "config_fingerprint"}:
+                raise ValueError("supported fields: request_id, profile, payload, wait, cancel, config_fingerprint")
+            wait, cancel = body.get("wait", True), body.get("cancel", False)
+            if type(wait) is not bool or type(cancel) is not bool or (cancel and not body.get("request_id")):
+                raise ValueError("wait and cancel must be booleans; cancellation requires request_id")
+            if not isinstance(body["payload"], dict):
+                raise ValueError("payload must be an object")
+            payload = body["payload"].copy()
             payload.setdefault("max_tokens", 1)
-            record = SCHEDULER.submit(owner, body["profile"], payload, body.get("request_id"), count_only=True)
+            record = SCHEDULER.submit(owner, body["profile"], payload, body.get("request_id"), count_only=True,
+                                      cancel_before_enqueue=cancel, expected_fingerprint=body.get("config_fingerprint"))
+            if not wait or cancel:
+                return web.json_response(record, status=202)
             while record["state"] not in TERMINAL:
                 await asyncio.sleep(0.25)
                 record = SCHEDULER.journal.get(record["request_id"], owner)

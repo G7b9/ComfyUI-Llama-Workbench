@@ -1,4 +1,5 @@
 import json
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -9,6 +10,7 @@ from lwb.nodes import LlamaWorkbenchManagedProfile
 from lwb.scheduler import ManagedServerProfile
 from lwb.services import ServiceConfig, ServiceProfile
 from lwb.strata import StrataProfile
+from lwb.version import build_version
 
 
 def fake_scheduler(profiles, runtime=None, model=None, wait=None, blocked=False):
@@ -103,3 +105,58 @@ def test_managed_profile_widget_preserves_ids_and_attaches_external_without_life
     assert backend.server_url == "https://example.invalid/tenant"
     assert backend.profile == "remote-id" and backend.model_name == "org/model"
     assert not backend.owned_by_workbench and backend.release_managed is None
+
+
+def test_checkout_version_uses_git_revision_and_detects_modified_tracked_files(tmp_path, monkeypatch):
+    (tmp_path / ".git").touch()  # Worktrees have a file here.
+    (tmp_path / "pyproject.toml").write_text('[project] # test\nversion = "2.3.4"\n[tool.foo]\n')
+    revision = "b" * 40
+    monkeypatch.setenv("LWB_BUILD_REVISION", "a" * 40)
+
+    def status(command, **options):
+        assert command[0] == "git" and "--no-optional-locks" in command
+        assert command[command.index("-C") + 1] == str(tmp_path)
+        assert options["timeout"] > 0
+        return subprocess.CompletedProcess(command, 0, stdout=(
+            f"# branch.oid {revision}\n# branch.head main\n1 .M N... private/path\n"
+        ))
+
+    monkeypatch.setattr("lwb.version.subprocess.run", status)
+    assert build_version(tmp_path) == {
+        "api_version": "1", "plugin_version": "2.3.4", "git_revision": revision,
+        "build": "local", "working_tree_dirty": True,
+    }
+
+
+def test_exported_plugin_does_not_misreport_parent_checkout(tmp_path, monkeypatch):
+    (tmp_path / ".git").mkdir()
+    plugin = tmp_path / "plugin"
+    plugin.mkdir()
+    (plugin / "pyproject.toml").write_text('[project]\nversion = "1.2.3"\n')
+    monkeypatch.delenv("LWB_BUILD_REVISION", raising=False)
+    monkeypatch.setattr("lwb.version.subprocess.run", lambda *_a, **_kw: pytest.fail("Unexpected Git"))
+    baseline = {
+        "api_version": "1", "plugin_version": "1.2.3", "git_revision": None,
+        "build": "exported", "working_tree_dirty": None,
+    }
+    assert build_version(plugin) == baseline
+    monkeypatch.setenv("LWB_BUILD_REVISION", "/private/credentials")
+    assert build_version(plugin) == baseline
+    monkeypatch.setenv("LWB_BUILD_REVISION", "A" * 64)
+    assert build_version(plugin) == {**baseline, "git_revision": "a" * 64}
+
+
+def test_catalog_reuses_startup_version_snapshot(monkeypatch):
+    calls = []
+
+    def read_version():
+        calls.append(True)
+        return {"api_version": "1", "plugin_version": "1.2.3"}
+
+    monkeypatch.setattr("lwb.catalog.build_version", read_version)
+    catalog = fake_scheduler({}).catalog
+    response = catalog.status()
+    assert response["api_version"] == response["version"]["api_version"]
+    response["version"]["plugin_version"] = "changed"
+    assert catalog.status()["version"]["plugin_version"] == "1.2.3"
+    assert len(calls) == 1

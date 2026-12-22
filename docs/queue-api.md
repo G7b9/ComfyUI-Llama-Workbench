@@ -165,9 +165,20 @@ curl --noproxy '*' http://127.0.0.1:8188/lwb/v1/requests \
 不变成仅供显示的文字。HTTP 错误保存 `error.status` 和原始 `error.body`，不进行第二次生成请求。
 结构化响应的 `finish_reason: length` 或原始 schema 校验失败会记为 `failed`，保留 `response`，不会重试；普通文本仍保留原有 finish reason 行为。
 
+## Token 计数
+
+`POST /lwb/v1/count_tokens` 接收与推理相同的 `profile`、`payload` 及可选的 `request_id`，
+按所选引擎计算实际输入、上下文容量、内部预留及可用输出 Token 数。默认同步返回计数结果。
+需要等待 GPU 的客户端可传入 `wait: false`，立即取得 HTTP 202 任务记录，随后使用
+`GET /lwb/v1/requests/{request_id}` 查询状态与计数结果。建议由调用方保存稳定的请求 ID，
+并通过可选的 `config_fingerprint` 固定档案配置。计数任务遵循统一 GPU 队列及取消协议。
+若原提交响应丢失，可使用相同请求 ID、档案和 payload，再传入 `wait: false`、`cancel: true`，
+从而在请求尚未入队时也能持久记录取消意图。
+
 ## 状态、取消与恢复
 
-正常状态：`accepted → queued → starting → running → completed/failed`。
+正常状态：`accepted → queued → starting → running → completed/failed`。GPU 被外部占用时，
+任务可在 `queued` 与 `starting` 之间进入 `waiting_for_gpu`，并提供占用者、等待时长与原因。
 排队取消为 `cancelled`；网络超时、断连或重启后的非终态为 `result_unknown`。
 
 排队取消删除精确队列项，已取出但尚未启动的节点也会检查持久状态，不会漏掉取消。

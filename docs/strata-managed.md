@@ -52,10 +52,20 @@ context, and unit invocation identity.
 `POST /lwb/v1/count_tokens` uses the same authorization, profile IDs and payload
 format as `/lwb/v1/requests`. An optional caller-chosen `request_id` enables
 status queries and cancellation through the existing request endpoints. The HTTP
-operation waits for its queued counting job to reach a terminal state. Counts
-require no inference submission. Strata text counting starts the service lazily
-when necessary; other adapters may load the model to obtain exact counts. Visual
-counting and any model loading execute in the same native queue.
+operation waits for its queued counting job to reach a terminal state by default.
+For background preparation, include `"wait": false` and a stable `request_id`.
+The endpoint immediately returns HTTP 202 with the durable request record.
+Query `/lwb/v1/requests/{request_id}` for results and GPU waiting information.
+An optional `config_fingerprint` pins the expected profile configuration.
+To cancel a previously submitted ID, use `/lwb/v1/requests/{request_id}/cancel`.
+If the original count submission may have been lost, submit the same count
+payload and request ID with `"wait": false, "cancel": true` to record cancellation
+even before enqueueing. A worker restart preserves the request record and marks
+unfinished requests `result_unknown`. When `/lwb/v1/status` reports
+`gpu.blocked=false`, a client can safely retry counting with a new request ID.
+Counts require no inference submission. Strata text counting starts the service
+lazily when necessary. Other adapters may load the model to obtain exact counts.
+Visual counting and any model loading execute in the same native queue.
 
 ```json
 {"profile":"strata-q4-1m","request_id":"budget-1","payload":{"messages":[{"role":"user","content":"hello"}],"max_tokens":32,"chat_template_kwargs":{"enable_thinking":false}}}
