@@ -1445,7 +1445,9 @@ class LlamaWorkbenchChat:
         release_owned_backend = bool(auto_unload) or bool(release_owned_server_after_run)
         try:
             reply, thinking_text = _chat_reply_and_thinking(backend, messages, **generation_settings)
-            reply, model_state = parse_skill_state(reply)
+            model_state = {}
+            if resolved_skill is not None:
+                reply, model_state = parse_skill_state(reply)
 
             # Some reasoning templates exhaust their completion on the reasoning
             # trace and return no `content` at all. Preserve that trace, then make
@@ -1458,7 +1460,8 @@ class LlamaWorkbenchChat:
                 reply, recovery_thinking = _chat_reply_and_thinking(backend, messages, **final_settings)
                 if recovery_thinking:
                     thinking_text = "\n\n".join(part for part in (thinking_text, recovery_thinking) if part)
-                reply, model_state = parse_skill_state(reply)
+                if resolved_skill is not None:
+                    reply, model_state = parse_skill_state(reply)
 
             # A Skill may ask for declared references. Re-run once with those exact files,
             # preventing unbounded context expansion or an execution loop.
@@ -1478,9 +1481,8 @@ class LlamaWorkbenchChat:
                     if recovery_thinking:
                         thinking_text = "\n\n".join(part for part in (thinking_text, recovery_thinking) if part)
                     reply, model_state = parse_skill_state(reply)
-            # Skill output contracts are prompt guidance only. The node returns
-            # the model's reply verbatim (apart from its optional runtime state
-            # tag) and never validates, rewrites, or rejects that reply.
+            # The parser separates protocol stages from the visible reply. The
+            # selected text is used as written, along with the latest state.
             if resolved_skill is not None:
                 flow_state["stage"] = str(model_state.get("stage") or flow_state.get("stage") or "in progress")[:120]
                 raw_options = model_state.get("options", [])

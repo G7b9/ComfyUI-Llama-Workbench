@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 
-from lwb.nodes import LlamaWorkbenchSkillLoader
+from lwb.nodes import LlamaWorkbenchChat, LlamaWorkbenchSkillLoader
 from lwb.skills import (
     build_runtime_contract_instruction,
     build_skill_instruction,
@@ -53,6 +53,55 @@ def test_skill_state_is_removed_from_user_visible_reply(tmp_path):
     )
     assert reply == "Need a format choice."
     assert protocol["options"] == ["vertical"]
+
+
+def test_skill_reply_uses_last_stage_with_references_from_earlier_tags():
+    reply, state = parse_skill_state(
+        '<lwb_skill_state>{"stage":"read","load_references":["references/base-en.txt"]}</lwb_skill_state>'
+        'I will now read the reference.\n\n'
+        '<lwb_skill_state>{"stage":"draft"}</lwb_skill_state>'
+        'Draft description.\n\n'
+        '<lwb_skill_state>{"stage":"finalizing","load_references":[],"final":false}</lwb_skill_state>'
+        'integrated_multimodal_description: Final description.\n\n'
+        'overall_soundscape: Room tone.\n\nnon_diegetic_music: N/A'
+    )
+    assert reply == ("integrated_multimodal_description: Final description.\n\n"
+                     "overall_soundscape: Room tone.\n\nnon_diegetic_music: N/A")
+    assert state == {"stage": "finalizing", "load_references": ["references/base-en.txt"], "final": False}
+
+
+def test_chat_loads_early_skill_reference_and_uses_final_text(tmp_path, monkeypatch):
+    _write_skill(tmp_path)
+    skill = discover_skills(tmp_path)[0]
+    monkeypatch.setattr("lwb.nodes.get_skill", lambda _: skill)
+    monkeypatch.setattr("lwb.nodes.build_skill_instruction",
+                        lambda skill, state: build_skill_instruction(skill, state, tmp_path))
+    final = "[Shot 1] A person stops at an open door."
+    calls = []
+
+    class Backend:
+        def chat(self, messages, **settings):
+            system_prompt = messages[0]["content"]
+            calls.append(system_prompt)
+            assert settings["enable_thinking"] is False
+            if len(calls) == 1:
+                return ('<lwb_skill_state>{"stage":"read","load_references":["references/guide.md",'
+                        '"../undeclared.txt"]}</lwb_skill_state>'
+                        'I will read the guide.\n'
+                        '<lwb_skill_state>{"stage":"draft","load_references":[]}</lwb_skill_state>Draft.')
+            assert "Reference references/guide.md:\nA reference." in system_prompt
+            return ('<lwb_skill_state>{"stage":"draft"}</lwb_skill_state>Discard this draft.\n'
+                    '<lwb_skill_state>{invalid}</lwb_skill_state>' + final +
+                    '<lwb_skill_state>{"stage":"complete","final":true}</lwb_skill_state>')
+
+    reply, history, state, thinking = LlamaWorkbenchChat().chat(
+        Backend(), "Write a shot plan", "[]", "{}", "request-id", skill={"selected": skill.id}
+    )["result"]
+    assert len(calls) == 2
+    assert reply == final and thinking == ""
+    assert json.loads(history)[-1] == {"role": "assistant", "content": final}
+    assert json.loads(state)["loaded_references"] == ["references/guide.md"]
+    assert json.loads(state)["final"] == final
 
 
 def test_generic_runtime_manifest_selects_reference_guides_and_validates_declared_contracts(tmp_path):

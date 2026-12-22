@@ -432,6 +432,10 @@ Select `Auto` for automatic selection or `None` for regular chat. For an
 existing Skill, copy its whole directory, including any referenced files,
 into this same `skills/` location.
 
+Chat consumes Skill state tags and loads declared references. If one reply has
+multiple tagged stages, Chat uses the last text section for `assistant_message`
+and history. The `thinking` switch controls the model's reasoning mode.
+
 `runtime.json` is optional and data-only. A Skill can declare a plain
 `Field: value` selector in the user message, map route values to its own
 declared reference files, and provide output-format guidance to the model.

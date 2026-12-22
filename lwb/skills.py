@@ -15,7 +15,7 @@ from typing import Any
 
 SKILLS_ROOT = Path(__file__).resolve().parent.parent / "skills"
 MAX_DOCUMENT_BYTES = 128 * 1024
-_STATE_TAG = re.compile(r"<lwb_skill_state>\s*(\{.*?\})\s*</lwb_skill_state>", re.DOTALL)
+_STATE_TAG = re.compile(r"<lwb_skill_state>(.*?)</lwb_skill_state>", re.DOTALL)
 _SAFE_SKILL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _SAFE_REFERENCE_SUFFIXES = {".md", ".txt", ".json", ".yaml", ".yml"}
 _RUNTIME_FILE = "runtime.json"
@@ -451,18 +451,31 @@ def parse_flow_state(raw: str) -> dict[str, Any]:
 
 
 def parse_skill_state(reply: str) -> tuple[str, dict[str, Any]]:
-    matches = list(_STATE_TAG.finditer(reply or ""))
-    if not matches:
-        return str(reply or "").strip(), {}
-    match = matches[-1]
-    try:
-        state = json.loads(match.group(1))
-    except json.JSONDecodeError:
-        state = {}
-    if not isinstance(state, dict):
-        state = {}
-    without_tag = (str(reply)[: match.start()] + str(reply)[match.end() :]).strip()
-    return without_tag, state
+    parts = _STATE_TAG.split(str(reply or ""))
+    state = {}
+    references = []
+    for encoded in parts[1::2]:
+        try:
+            current = json.loads(encoded)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(current, dict):
+            continue
+        state = current
+        requested = current.get("load_references")
+        if isinstance(requested, list):
+            references.extend(item for item in requested if isinstance(item, str))
+    if references:
+        state["load_references"] = list(dict.fromkeys(references))
+
+    text_parts = parts[::2]
+    if len(text_parts) > 2:
+        # Some models emit state between drafts. Keep the last text section,
+        # whether the model placed its final state before or after it.
+        answer = next((part.strip() for part in reversed(text_parts) if part.strip()), "")
+    else:
+        answer = "".join(text_parts).strip()
+    return answer, state
 
 
 def build_skill_instruction(skill: Skill, flow_state: dict[str, Any], root: Path = SKILLS_ROOT) -> str:
@@ -478,6 +491,9 @@ def build_skill_instruction(skill: Skill, flow_state: dict[str, Any], root: Path
     chunks.append(
         "At the end of every answer append one machine-readable state tag exactly once: "
         '<lwb_skill_state>{"stage":"short stage","options":[],"load_references":[],"final":false}</lwb_skill_state>. '
-        "Only request listed references. Set final true only when the requested text deliverable is complete."
+        "If you need a listed reference that is not loaded, return only the state tag with that reference "
+        "in load_references and final false. Wait for Workbench to load it before drafting. "
+        "When delivering the requested text, emit it once in the Skill's format. Omit status narration, "
+        "preambles, and drafts unless the user requests them. Set final true when the deliverable is complete."
     )
     return "\n\n".join(chunks)
