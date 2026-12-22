@@ -54,6 +54,64 @@ def test_strata_constrained_decoding_requires_explicit_post_validate():
     assert info["strategy"] == "post_validate"
 
 
+@pytest.mark.parametrize(("settings", "remaining", "expected"), [
+    (None, 32, 32),
+    ({"max_tokens": -1}, 8192, 4096),
+    ({"max_tokens": 512}, 8192, 512),
+    (None, 0, None),
+])
+def test_strata_managed_chat_widget_token_budget(tmp_path, monkeypatch, settings, remaining, expected):
+    from types import SimpleNamespace
+
+    from lwb.backend import BackendError, ManagedProfileBackend
+    from lwb.nodes import LlamaWorkbenchChat
+
+    config = profile(tmp_path)
+    scheduler = Scheduler(Journal(tmp_path / "requests.db"), {"strata": config})
+    adapter = scheduler.engine.strata
+    generate = []
+    calls = []
+
+    class Session:
+        def get(self, url, **kwargs):
+            if url.endswith("/v1/models"):
+                result = {"data": [{"id": config.model_alias}]}
+            else:
+                assert url.endswith("/props")
+                result = {"default_generation_settings": {"n_ctx": config.context_size}}
+            return SimpleNamespace(ok=True, json=lambda: result)
+
+        def post(self, url, json, **kwargs):
+            if url.endswith("/count_tokens"):
+                assert json["max_tokens"] > 0
+                result = {"input_tokens": config.context_size - remaining - 8, "reserved_tokens": 8}
+            else:
+                assert url.endswith("/chat/completions")
+                generate.append(json["max_tokens"])
+                result = {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+            return SimpleNamespace(ok=True, json=lambda: result)
+
+    backend = SimpleNamespace(_session=Session(), server_url="http://localhost:18201",
+                              context_size=config.context_size, timeout_seconds=1)
+    monkeypatch.setattr(adapter, "start", lambda *_a, **_kw: backend)
+    monkeypatch.setattr(adapter, "identity", lambda: {"kind": "strata", "pid": 1})
+    monkeypatch.setattr(adapter, "begin_request", lambda _: calls.append("begin"))
+    monkeypatch.setattr(adapter, "end_request", lambda _: calls.append("end"))
+    monkeypatch.setattr(adapter, "stop", lambda lease_owner: calls.append("stop"))
+    connection = ManagedProfileBackend(scheduler, "strata")
+    chat = LlamaWorkbenchChat()
+    args = (connection, "hello", "[]", "{}", "request-id")
+
+    if expected is None:
+        with pytest.raises(BackendError, match="context overflow"):
+            chat.chat(*args, settings=settings)
+    else:
+        assert chat.chat(*args, settings=settings)["result"][0] == "ok"
+    assert generate == ([] if expected is None else [expected])
+    assert calls == ["begin", "end", "stop"]
+    assert not scheduler.blocked and scheduler.lease_owner is None
+
+
 def test_strata_reconcile_uses_exact_unit_generation(monkeypatch):
     identity = {"unit": "lwb-strata-" + "0" * 32 + ".service", "invocation_id": "original"}
     monkeypatch.setattr(

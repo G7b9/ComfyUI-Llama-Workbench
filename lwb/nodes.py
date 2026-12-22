@@ -1239,7 +1239,7 @@ class LlamaWorkbenchChatSettings:
             "required": {
                 "system_prompt": ("STRING", {"default": "You are a helpful local AI assistant.", "multiline": True}),
                 "max_history_messages": ("INT", {"default": 24, "min": 0, "max": 200}),
-                "max_tokens": ("INT", {"default": -1, "min": -1, "max": 65536}),
+                "max_tokens": ("INT", {"default": -1, "min": -1, "max": 65536, "tooltip": "-1 uses the automatic output budget for Managed Profile and unlimited output for backends that support it."}),
                 "temperature": ("FLOAT", {"default": 0.7, "min": 0.0, "max": 2.0, "step": 0.01}),
                 "top_p": ("FLOAT", {"default": 0.9, "min": 0.0, "max": 1.0, "step": 0.01}),
                 "top_k": ("INT", {"default": 40, "min": 0, "max": 200}),
@@ -1316,7 +1316,7 @@ class LlamaWorkbenchChat:
                 "lwb_history_json": ("STRING", {"default": "[]", "hidden": True}),
                 "lwb_flow_state_json": ("STRING", {"default": "{}", "hidden": True}),
                 "lwb_request_id": ("STRING", {"default": "", "hidden": True}),
-                "max_tokens": ("INT", {"default": -1, "min": -1, "max": 65536, "tooltip": "-1 means unlimited output tokens."}),
+                "max_tokens": ("INT", {"default": -1, "min": -1, "max": 65536, "tooltip": "-1 uses the automatic output budget for Managed Profile and unlimited output for backends that support it."}),
                 "seed": ("INT", {"default": -1, "min": -1, "max": 0x7FFFFFFF, "control_after_generate": True}),
                 "use_cache": ("BOOLEAN", {"default": True, "tooltip": "Default on: reuse the result for an unchanged complete request. This is independent of seed; turn off to force a fresh model request."}),
                 "thinking": (["off", "auto", "on"], {"default": "off", "tooltip": "off suppresses supported reasoning-model thinking output; auto leaves the model template unchanged."}),

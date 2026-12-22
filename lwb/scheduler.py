@@ -36,6 +36,7 @@ from .services import ServiceProfile, parse_service_profiles, probe_model, scrip
 NODE = "LlamaWorkbench_QueuedText"
 TERMINAL = {"completed", "failed", "cancelled", "result_unknown"}
 OP_TERMINAL = TERMINAL | {"ready"}
+WORKFLOW_DEFAULT_OUTPUT_TOKENS = 4096
 
 
 class CancelledBeforeInference(Exception):
@@ -988,7 +989,8 @@ class Scheduler:
         model_id, actual_ctx = verify_model_metadata(config, models, props, expected_context=backend.context_size)
         return model_id, actual_ctx, props
 
-    def preflight(self, backend, payload, multimodal=False, prepared=None, count_only=False, config=None):
+    def preflight(self, backend, payload, multimodal=False, prepared=None, count_only=False,
+                  config=None, fit_output=False):
         session = backend._session  # trust_env=False, including SOCKS proxies
         base = backend.server_url
         config = self.engine.config if config is None else config
@@ -1087,7 +1089,10 @@ class Scheduler:
             method = "apply-template + tokenize"
         if "input_tokens" in payload and payload["input_tokens"] != count:
             raise ValueError(f"input_tokens assertion mismatch: server counted {count}")
-        if not count_only and count + payload["max_tokens"] + reserve > actual_ctx:
+        available = max(0, actual_ctx - count - reserve)
+        if fit_output and available:
+            payload["max_tokens"] = min(payload["max_tokens"], available)
+        if not count_only and payload["max_tokens"] > available:
             raise ValueError(
                 f"context overflow: {count} input + {payload['max_tokens']} output + {reserve} reserved > actual n_ctx {actual_ctx}; no truncation"
             )
@@ -1096,7 +1101,7 @@ class Scheduler:
             "n_ctx": actual_ctx,
             "input_tokens": count,
             "reserved_tokens": reserve,
-            "available_output_tokens": max(0, actual_ctx - count - reserve),
+            "available_output_tokens": available,
             "token_counting": {"available": True, "method": method},
         }
         if structured:
@@ -1117,6 +1122,15 @@ class Scheduler:
         from .backend import BackendError, _chat_response_from_choice
         from .multimodal import has_media
         config = self.engine.prepare(self.profiles[profile])
+        body = {k: v for k, v in settings.items() if k in {
+            "temperature", "max_tokens", "top_p", "top_k", "min_p", "presence_penalty",
+            "repeat_penalty", "seed", "response_format", "structured_output_mode", "chat_template_kwargs"}}
+        body["messages"] = messages
+        maximum = body.get("max_tokens", -1)
+        if type(maximum) is not int or (maximum != -1 and maximum <= 0):
+            raise BackendError("Managed Chat max_tokens must be -1 (automatic) or a positive integer")
+        automatic = maximum == -1
+        body["max_tokens"] = min(WORKFLOW_DEFAULT_OUTPUT_TOKENS, config.context_size) if automatic else maximum
         external = not getattr(config, "managed", True)
         remote = external and config.resource_group == "remote"
         with (nullcontext() if remote else self.gpu):
@@ -1133,12 +1147,6 @@ class Scheduler:
                     backend = self.engine.external.backend(config)
                 else:
                     backend, lease_owner = self._start_managed(profile, config, "workflow", "workflow")
-                body = {k: v for k, v in settings.items() if k in {
-                    "temperature", "max_tokens", "top_p", "top_k", "min_p", "presence_penalty",
-                    "repeat_penalty", "seed", "response_format", "structured_output_mode", "chat_template_kwargs"}}
-                body["messages"] = messages
-                if type(body.get("max_tokens")) is not int or body["max_tokens"] <= 0:
-                    raise ValueError("Managed Chat requires explicit positive max_tokens")
                 if settings.get("enable_thinking") is not None:
                     body["chat_template_kwargs"] = {**body.get("chat_template_kwargs", {}),
                         "enable_thinking": bool(settings["enable_thinking"])}
@@ -1149,7 +1157,7 @@ class Scheduler:
                 original_body = body
                 prepared = []
                 info = self.preflight(backend, body, multimodal=has_media(messages), prepared=prepared,
-                                      config=config if external else None)
+                                      config=config if external else None, fit_output=automatic)
                 body = prepared[0]
                 if external:
                     info.update(self.engine.snapshot(profile, None, config=config))

@@ -100,8 +100,10 @@ template kwargs and structured format. This counts decoded media rather than
 text placeholders. HTTP/file image URLs, tools, audio and video messages are not
 accepted by this managed path. Managed llama visual budgeting is unavailable;
 use the existing Connection path and distinguish its visual tests from the text
-queue. Unlimited `max_tokens=-1` remains available on old nodes/backends; managed
-profiles require a positive output reservation.
+queue. A Managed Profile workflow with `max_tokens=-1` reserves up to 4096
+output tokens, within the remaining context when exact counting is available.
+A positive limit reserves exactly that many tokens. HTTP queued requests still
+require an explicit positive `max_tokens`.
 
 Snapshots include engine, profile, configuration fingerprint, logical context,
 verified weight identity when configured, binary hash when configured and exact
@@ -134,7 +136,7 @@ To use a managed profile in an existing ComfyUI workflow, replace its backend
 provider with the Managed Profile node and select the profile explicitly. Keep
 its Chat, settings, Skill and ordered image wiring, and enable Chat's owned
 release before downstream image or video sampling. Preserve the original
-workflow export and use a positive output token reservation for managed Chat.
+workflow export and use a positive `max_tokens` to request a specific output limit.
 
 Establish distinct reviewed text and visual profiles where their resource
 requirements differ. Measure visual capacity with the configured visual model
