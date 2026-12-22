@@ -18,7 +18,7 @@ import requests
 
 from .backend import ServerBackend
 from .engines import digest_file, fingerprint, gpu_clear
-from .process import ServerLaunchError, ServerStartupTimeout
+from .process import ServerLaunchError, ServerStartupTimeout, check_listen_address, process_identity
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,17 +122,24 @@ def unit_state(unit):
 
 
 def strata_dead(identity):
+    return strata_observation(identity) == "stopped"
+
+
+def strata_observation(identity):
     try:
         state = unit_state(identity["unit"])
         if state is None:
-            return not identity.get("startup_pending")
-        return (
-            state["InvocationID"] == identity.get("invocation_id")
-            and state["ActiveState"] in {"inactive", "failed"}
-            and state["MainPID"] == "0"
-        )
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError, ServerLaunchError):
-        return False
+            return "unknown" if identity.get("startup_pending") else "stopped"
+        if state["InvocationID"] != identity.get("invocation_id"):
+            return "unknown"
+        if state["ActiveState"] in {"inactive", "failed"} and state["MainPID"] == "0":
+            return "stopped"
+        pid = int(state["MainPID"])
+        if state["ActiveState"] == "active" and pid > 0 and pid == identity.get("pid"):
+            return "running"
+        return "unknown"
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, ServerLaunchError):
+        return "unknown"
 
 
 class StrataService:
@@ -145,12 +152,14 @@ class StrataService:
         state = unit_state(self.unit)
         if state is not None and self.invocation and state["InvocationID"] != self.invocation:
             raise ServerLaunchError("Strata service generation changed")
+        pid = int(state["MainPID"]) if state else None
         return {
             "kind": "strata",
             "unit": self.unit,
             "invocation_id": self.invocation,
             "startup_pending": self.invocation is None,
-            "pid": int(state["MainPID"]) if state else None,
+            "pid": pid,
+            "pid_generation": process_identity(pid),
             "config_fingerprint": fingerprint(self.config),
             "ownership": "workbench_created",
         }
@@ -182,8 +191,18 @@ class StrataService:
         backend._session.headers["Authorization"] = "Bearer " + self.secret
         return backend
 
-    def probe(self, backend):
-        response = backend._session.get(backend.server_url + "/v1/status", timeout=5)
+    def owns_endpoint(self, pid):
+        from .services import owns_listener
+
+        return pid and owns_listener(pid, self.config.host, self.config.port) is True
+
+    def probe(self, backend, identity=None):
+        identity = self.identity() if identity is None else identity
+        if not self.owns_endpoint(identity["pid"]):
+            raise ServerLaunchError("Strata listening socket ownership is unconfirmed")
+        response = backend._session.get(
+            backend.server_url + "/v1/status", timeout=5, allow_redirects=False,
+        )
         response.raise_for_status()
         status = response.json()
         if (
@@ -217,6 +236,7 @@ class StrataService:
                         backend.server_url + "/v1/load",
                         json={"model": config.model_alias},
                         timeout=kwargs.get("wait_seconds", config.startup_timeout_seconds),
+                        allow_redirects=False,
                     )
                     response.raise_for_status()
                 except requests.RequestException as exc:
@@ -231,9 +251,7 @@ class StrataService:
         if type(lock_fd) is not int:
             raise ServerLaunchError("Strata requires the shared GPU lock descriptor")
         gpu_clear()
-        with socket.socket() as sock:
-            if sock.connect_ex((config.host, config.port)) == 0:
-                raise ServerLaunchError("Strata managed endpoint occupied by another service")
+        check_listen_address(config.host, config.port)
         unit = "lwb-strata-" + uuid.uuid4().hex + ".service"
         if unit_state(unit) is not None:
             raise ServerLaunchError("Unexpected managed Strata unit collision")
@@ -290,11 +308,12 @@ class StrataService:
                     command, env=env, capture_output=True, text=True, timeout=30
                 )
                 if result.returncode:
+                    detail = result.stderr.replace(self.secret, "[redacted]")[:600]
                     if unit_state(self.unit) is None:
                         self.__init__()
-                        raise ServerLaunchError("Strata start failed: " + result.stderr[:600])
+                        raise ServerLaunchError("Strata start failed: " + detail)
                     raise ServerStartupTimeout(
-                        "Strata start outcome uncertain: " + result.stderr[:600]
+                        "Strata start outcome uncertain: " + detail
                     )
                 state = unit_state(self.unit)
                 if not state:
@@ -314,10 +333,14 @@ class StrataService:
         backend = self.backend(kwargs.get("timeout_seconds", 3600))
         deadline = time.monotonic() + kwargs.get("wait_seconds", config.startup_timeout_seconds)
         while time.monotonic() < deadline:
-            if not self.status()["running"]:
+            identity = self.identity()
+            if not identity["pid"]:
                 raise ServerLaunchError("Strata service exited during startup")
+            if not self.owns_endpoint(identity["pid"]):
+                time.sleep(0.25)
+                continue
             try:
-                status = self.probe(backend)
+                status = self.probe(backend, identity)
                 if status.get("loaded") is True or (lazy and status.get("loaded") is False):
                     return backend
             except (requests.RequestException, ValueError):

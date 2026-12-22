@@ -479,6 +479,8 @@ Submit text through this API to participate in the GPU lease.
 
 Administrator profiles can select NInfer Docker, llama.cpp, or Strata while keeping the native queue and existing Chat/Skill backend. See [managed engines and acceptance](docs/managed-engines.md) for ownership, GPU handoff, multimodal budgeting, and deployment examples.
 
+See the [Workbench service API](docs/workbench-service-api.md) for model discovery, preloading and unloading, and configuration of script-managed and external OpenAI-compatible services.
+
 ## Structured output compatibility
 
 The managed queue and Managed Profile support equivalent finite-key schema

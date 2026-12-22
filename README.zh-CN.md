@@ -384,6 +384,8 @@ Skill 状态解析。测试不需要 ComfyUI、模型或 GPU。
 
 管理员 profile 可选择 NInfer Docker、llama.cpp 或 Strata，继续共用原生队列与 Chat/Skill 后端。Managed Profile 节点按所选档案加载模型。所有权、GPU 交接、视觉预算与验收见[受管引擎文档](docs/managed-engines.md)。
 
+模型目录、预加载及卸载接口，以及通用脚本和外部 OpenAI 兼容服务的配置见 [Workbench 服务 API](docs/workbench-service-api.md)。
+
 ## 结构化输出兼容
 
 受管队列与 Managed Profile 支持有限枚举键的等价转换，并按原始 schema 校验最终输出。

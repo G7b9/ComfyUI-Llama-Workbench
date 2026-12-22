@@ -1624,18 +1624,37 @@ class LlamaWorkbenchManagedProfile:
     CATEGORY = "Llama Workbench / Backend"
     RETURN_TYPES = ("LLAMA_WORKBENCH_BACKEND",)
     FUNCTION = "connect"
+    DESCRIPTION = "Use a registered Workbench profile through the scheduler."
+    _no_profiles = "configure administrator profiles"
 
     @classmethod
     def INPUT_TYPES(cls):
         from .scheduler import SCHEDULER
-        profiles = list(SCHEDULER.profiles) if SCHEDULER else ["configure administrator profiles"]
-        return {"required": {"profile": (profiles,)}}
+        entries = SCHEDULER.catalog.profiles() if SCHEDULER else []
+        profiles = [entry["id"] for entry in entries] or [cls._no_profiles]
+
+        def summary(entry):
+            state = entry["runtime_state"]
+            if state == "stopped" and entry["capabilities"]["lifecycle"]["auto_start"]:
+                state = "stopped, starts on demand"
+            if not entry["schedulable"]:
+                state += ", unavailable for scheduling"
+            name = entry["display_name"]
+            if name != entry["id"]:
+                name = f"{name} ({entry['id']})"
+            return (f"{name} · {entry['engine']} · "
+                    f"{entry['logical_context']:,} tokens · {state}")
+
+        tooltip = "\n".join(map(summary, entries)) if entries else "No profiles are registered."
+        return {"required": {"profile": (profiles, {"tooltip": tooltip})}}
 
     def connect(self, profile):
         from .backend import ManagedProfileBackend
         from .scheduler import SCHEDULER
-        if SCHEDULER is None or profile not in SCHEDULER.profiles:
-            raise ValueError("unknown administrator profile")
+        if SCHEDULER is None:
+            raise ValueError("Workbench scheduler is unavailable")
+        if profile not in SCHEDULER.profiles:
+            raise ValueError("Workbench profile is not registered")
         return (ManagedProfileBackend(SCHEDULER, profile),)
 
 

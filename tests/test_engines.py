@@ -60,6 +60,9 @@ def container(profile, cid="d" * 64):
             "PortBindings": {"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "18200"}]},
             "RestartPolicy": {"Name": "no"},
         },
+        "NetworkSettings": {
+            "Ports": {"8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "18200"}]},
+        },
     }
 
 
@@ -127,7 +130,9 @@ def test_external_lock_failure_does_not_kill_native_worker(tmp_path):
     external.close()
 
 
-@pytest.mark.parametrize("change", ["id", "image", "command", "generation", "mount", "privileged"])
+@pytest.mark.parametrize(
+    "change", ["id", "image", "command", "generation", "mount", "privileged", "published_port"]
+)
 def test_identity_mismatch_never_stops_container(monkeypatch, profile, change):
     c = container(profile)
     obj = NInferDocker()
@@ -144,6 +149,8 @@ def test_identity_mismatch_never_stops_container(monkeypatch, profile, change):
         c["Mounts"][0]["RW"] = True
     if change == "privileged":
         c["HostConfig"]["Privileged"] = True
+    if change == "published_port":
+        c["NetworkSettings"]["Ports"]["8080/tcp"][0]["HostIp"] = "0.0.0.0"
     monkeypatch.setattr(engines, "inspect_container", lambda cid: c)
     calls = []
     monkeypatch.setattr(engines, "docker", lambda *a: calls.append(a))
@@ -167,6 +174,48 @@ def test_container_recovery_uses_daemon_not_host_pid(monkeypatch, profile):
 
     monkeypatch.setattr(engines, "inspect_container", unavailable)
     assert not container_dead(identity)
+
+
+def test_docker_runtime_reads_cached_verified_generation(monkeypatch, profile):
+    c = container(profile)
+    state = c["State"]
+    identity = {
+        "kind": "docker", "container_id": c["Id"], "image_id": c["Image"],
+        "started_at": state["StartedAt"], "pid": state["Pid"],
+    }
+    probes = []
+
+    def inspect(cid):
+        probes.append(cid)
+        return c
+
+    monkeypatch.setattr(engines, "inspect_container", inspect)
+    manager = engines.EngineManager(object())
+    assert manager.runtime_observation(identity) == "unknown"
+    assert probes == []
+    manager.refresh_runtime(identity)
+    assert manager.runtime_observation(identity) == "running"
+    assert probes == [c["Id"]]
+    state["StartedAt"] = "later"
+    manager.refresh_runtime(identity)
+    assert manager.runtime_observation(identity) == "unknown"
+    state.update(Running=False, Status="exited")
+    manager.refresh_runtime(identity)
+    assert manager.runtime_observation(identity) == "stopped"
+
+
+def test_model_metadata_rejects_alias_context_and_engine_mismatch(profile):
+    models = {"data": [{"id": profile.model_alias}]}
+    props = {"default_generation_settings": {"n_ctx": profile.context_size}, "backend": "ninfer"}
+    assert engines.verify_model_metadata(profile, models, props) == (
+        profile.model_alias, profile.context_size,
+    )
+    with pytest.raises(ValueError, match="model alias"):
+        engines.verify_model_metadata(profile, {"data": [{"id": "another-model"}]}, props)
+    with pytest.raises(ValueError, match="refusing fallback"):
+        engines.verify_model_metadata(profile, models, props, expected_context=32768)
+    with pytest.raises(ValueError, match="backend identity"):
+        engines.verify_model_metadata(profile, models, {**props, "backend": "another-engine"})
 
 
 def test_adopted_stop_targets_full_id_and_preserves_container(monkeypatch, profile):
@@ -367,6 +416,32 @@ def test_mixed_group_checks_gpu_for_legacy_llama(monkeypatch):
     monkeypatch.setattr(engines, 'gpu_clear', lambda: checked.append(True))
     assert manager.start(ManagedServerProfile(binary_path='llama', model_path='m.gguf')) == 'backend'
     assert checked == [True]
+
+
+def test_preload_refusal_does_not_claim_legacy_server_or_leave_quarantine(tmp_path):
+    from lwb.scheduler import ManagedServerProfile
+
+    def refuse(*args, **kwargs):
+        raise ServerLaunchError("Owned process belongs to another lease")
+
+    llama = SimpleNamespace(
+        start=refuse, is_running_for=lambda _: False,
+        status=lambda: {"pid": 42, "running": True, "lease_owner": "legacy"},
+        stop=lambda **kwargs: pytest.fail("legacy process must be untouched"),
+    )
+    config = ManagedServerProfile(binary_path="llama", model_path="model.gguf")
+    scheduler = Scheduler(Journal(tmp_path / "journal.db"), {"text": config}, server=llama)
+    scheduler.queue = SimpleNamespace(
+        mutex=__import__("threading").RLock(), queue=[], put=lambda item: None,
+    )
+    operation = scheduler.submit_operation("admin", "text", "load")
+    result = scheduler.run("@" + operation["operation_id"])
+    assert result["state"] == "failed"
+    assert "another lease" in result["error"]["message"]
+    assert scheduler.lease_owner is None
+    assert scheduler.journal.meta("lease") is None
+    scheduler.idle_release()
+    assert not scheduler.blocked
 
 
 def test_idle_observer_ignores_cooperating_external_lock(tmp_path):

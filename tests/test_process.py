@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+import os
+import socket
+import subprocess
+import sys
+
 import pytest
 
 import lwb.process as process_module
@@ -121,20 +126,92 @@ def test_no_process_discovery_or_port_based_cleanup():
 def test_start_refuses_a_preexisting_unowned_server(monkeypatch, tmp_path):
     model = tmp_path / "model.gguf"
     model.write_bytes(b"gguf")
-    config = ServerLaunchConfig(binary_path="unused", model_path=str(model), port=50123)
     server = OwnedServer()
-
     monkeypatch.setattr(process_module, "_resolve_binary", lambda _: "llama-server")
-    monkeypatch.setattr(server, "_endpoint_responds", lambda current: current is config)
 
-    with pytest.raises(ServerLaunchError, match="not owned by this Workbench session"):
-        server.start(config)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        config = ServerLaunchConfig("unused", str(model), port=listener.getsockname()[1])
+        with pytest.raises(ServerLaunchError, match="not owned by this Workbench session"):
+            server.start(config)
 
 
-def test_startup_failure_diagnostics_are_drained_while_lifecycle_lock_held(tmp_path):
-    import os
-    import sys
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux loopback addresses")
+def test_tcp_bind_checks_address_and_wildcard():
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        process_module.check_listen_address("127.0.0.2", port)
+        with pytest.raises(ServerLaunchError, match="occupied"):
+            process_module.check_listen_address("0.0.0.0", port)
+        if socket.has_ipv6:
+            with socket.socket(socket.AF_INET6) as ipv6:
+                if ipv6.getsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY) == 0:
+                    with pytest.raises(ServerLaunchError, match="occupied"):
+                        process_module.check_listen_address("::", port)
 
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Uses Linux procfs identities")
+def test_owned_llama_readiness_rejects_listener_from_another_process(monkeypatch):
+    server = OwnedServer()
+    monkeypatch.setattr(server._session, "get", lambda *a, **k: pytest.fail("checked foreign HTTP"))
+    command = [sys.executable, "-c", "import time; time.sleep(10)"]
+    with socket.socket() as listener, subprocess.Popen(command) as child:
+        try:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            server._process = child
+            config = ServerLaunchConfig("unused", "unused", port=listener.getsockname()[1])
+            with pytest.raises(process_module.ServerStartupTimeout):
+                server._wait_ready(config, 0.01)
+        finally:
+            child.terminate()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Uses Linux procfs identities")
+def test_process_observation_compares_start_ticks_and_boot_id():
+    identity = process_module.process_identity(os.getpid())
+    assert process_module.process_observation(identity) == "running"
+    assert process_module.process_observation({**identity, "start_ticks": "old"}) == "stopped"
+    assert process_module.process_observation({**identity, "boot_id": "old"}) == "stopped"
+    assert process_module.process_observation({**identity, "boot_id": "unknown"}) == "unknown"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Fake llama executable uses a shebang")
+def test_launched_llama_listener_is_verified_and_released(tmp_path):
+    binary = tmp_path / "fake-llama-server"
+    binary.write_text(
+        f"#!{sys.executable}\n"
+        "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+        "import sys\n"
+        "if '--version' in sys.argv: sys.exit(0)\n"
+        "class Handler(BaseHTTPRequestHandler):\n"
+        "    def do_GET(self):\n"
+        "        self.send_response(200)\n"
+        "        self.end_headers()\n"
+        "port = int(sys.argv[sys.argv.index('--port') + 1])\n"
+        "HTTPServer(('127.0.0.1', port), Handler).serve_forever()\n"
+    )
+    binary.chmod(0o700)
+    model = tmp_path / "test.gguf"
+    model.write_bytes(b"test")
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    server = OwnedServer()
+    config = ServerLaunchConfig(str(binary), str(model), port=port)
+    try:
+        backend = server.start(config, wait_seconds=5)
+        assert backend.server_url == f"http://127.0.0.1:{port}"
+    finally:
+        server.stop()
+    assert server.status()["running"] is False
+    process_module.check_listen_address(config.host, port)
+
+
+def test_startup_failure_diagnostics_are_drained_while_lifecycle_lock_held(tmp_path, monkeypatch):
     if os.name == "nt":
         pytest.skip("test executable uses a POSIX shebang")
     binary = tmp_path / "fake-llama-server"
@@ -145,8 +222,7 @@ def test_startup_failure_diagnostics_are_drained_while_lifecycle_lock_held(tmp_p
     model = tmp_path / "model.gguf"
     model.write_bytes(b"gguf")
     server = OwnedServer()
-    # No service is adopted or terminated; avoid any dependency on a free port.
-    server._endpoint_responds = lambda config: False
+    monkeypatch.setattr(process_module, "check_listen_address", lambda *_: None)
     with pytest.raises(ServerLaunchError, match="CUDA allocation failed"):
         server.start(ServerLaunchConfig(str(binary), str(model), port=65534), wait_seconds=3)
     assert not server.is_running
@@ -163,11 +239,10 @@ def test_startup_probes_ignore_inherited_socks_proxy(monkeypatch):
 
     monkeypatch.setattr(process_module.requests.Session, "get", get)
     config = ServerLaunchConfig("unused", "unused")
-    assert OwnedServer._endpoint_responds(config)
     server = OwnedServer()
     server._process = type("Process", (), {"poll": lambda self: None})()
     assert server._wait_ready(config, 1).startswith("http://127.0.0.1")
-    assert observed == [False, False]
+    assert observed == [False]
 
 
 def test_models_200_does_not_override_loading_health(monkeypatch):
@@ -252,7 +327,7 @@ sys.exit(2)
     model = tmp_path / "model.gguf"
     model.write_bytes(b"test")
     server = OwnedServer()
-    monkeypatch.setattr(server, "_endpoint_responds", lambda _: False)
+    monkeypatch.setattr(process_module, "check_listen_address", lambda *_: None)
     with pytest.raises(ServerLaunchError, match="unsupported cache type turbo4"):
         server.start(
             ServerLaunchConfig(

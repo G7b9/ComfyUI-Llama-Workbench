@@ -13,16 +13,18 @@ import math
 import os
 from pathlib import Path
 import re
-import socket
 import subprocess
+import sys
 import threading
 import time
+from urllib.parse import urlsplit
 import uuid
 
 import requests
 
 from .backend import ServerBackend
-from .process import ServerLaunchError, ServerStartupTimeout
+from .process import ServerLaunchError, ServerStartupTimeout, check_listen_address, process_observation
+from .services import ExternalService, GenericScriptService, ServiceProfile
 
 
 def digest_file(path):
@@ -35,6 +37,33 @@ def digest_file(path):
 
 def fingerprint(config):
     return hashlib.sha256(json.dumps(asdict(config), sort_keys=True).encode()).hexdigest()
+
+
+def verify_model_metadata(config, models, props, *, expected_context=None):
+    """Verify the legacy adapters' OpenAI model identity and observed context."""
+    entries = models.get("data") if isinstance(models, dict) else None
+    first = entries[0] if isinstance(entries, list) and entries else None
+    model_id = first.get("id") if isinstance(first, dict) else None
+    if not isinstance(model_id, str) or not model_id:
+        raise ValueError("server did not disclose a model ID")
+    alias = getattr(config, "model_alias", "")
+    if alias and model_id != alias:
+        raise ValueError("server model ID differs from the configured model alias")
+    if not isinstance(props, dict):
+        raise ValueError("server did not disclose actual n_ctx")
+    if isinstance(config, NInferProfile) and props.get("backend") != "ninfer":
+        raise ValueError("server did not confirm the NInfer backend identity")
+    defaults = props.get("default_generation_settings")
+    actual_ctx = defaults.get("n_ctx") if isinstance(defaults, dict) else None
+    if type(actual_ctx) is not int or actual_ctx <= 0:
+        raise ValueError("server did not disclose actual n_ctx")
+    if expected_context is None:
+        expected_context = config.context_size
+    if actual_ctx != expected_context:
+        raise ValueError(
+            f"actual n_ctx={actual_ctx} differs from requested {expected_context}; refusing fallback"
+        )
+    return model_id, actual_ctx
 
 
 def container_process(pid, command):
@@ -232,8 +261,13 @@ def docker(*args):
 
 
 def inspect_container(cid):
+    if not isinstance(cid, str) or not re.fullmatch(r"[a-f0-9]{64}", cid):
+        raise ServerLaunchError("Docker identity requires a complete container ID")
     # Only a definitive not-found from a functioning daemon proves absence.
-    result = subprocess.run(["docker", "inspect", cid], capture_output=True, text=True, timeout=30)
+    result = subprocess.run(
+        ["docker", "inspect", "--type", "container", cid],
+        capture_output=True, text=True, timeout=30,
+    )
     if result.returncode:
         if "No such object:" in result.stderr or "No such container:" in result.stderr:
             return None
@@ -242,21 +276,33 @@ def inspect_container(cid):
 
 
 def container_dead(identity):
+    return container_observation(identity) == "stopped"
+
+
+def container_observation(identity):
     try:
         current = inspect_container(identity["container_id"])
-        return current is None or (
-            current["Id"] == identity["container_id"]
-            and not current["State"]["Running"]
-            and current["State"]["Status"]
-            in (
-                {"exited", "dead"}
-                if identity.get("startup_pending")
-                else {"exited", "dead", "created"}
-            )
-            and not current["State"].get("Restarting")
-        )
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError, ServerLaunchError):
-        return False
+        if current is None:
+            return "stopped"
+        state = current["State"]
+        if current["Id"] != identity["container_id"] or state.get("Restarting"):
+            return "unknown"
+        if state["Status"] in {"exited", "dead", "created"} and not state["Running"]:
+            if state["Status"] == "created" and identity.get("startup_pending"):
+                return "unknown"
+            return "stopped"
+        if (
+            state["Running"]
+            and state["Status"] == "running"
+            and not identity.get("startup_pending")
+            and identity.get("started_at") == state["StartedAt"]
+            and identity.get("pid") == state["Pid"]
+            and identity.get("image_id") == current["Image"]
+        ):
+            return "running"
+        return "unknown"
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, ServerLaunchError):
+        return "unknown"
 
 
 def gpu_occupants():
@@ -314,10 +360,12 @@ class NInferDocker:
         self.provenance = None
         self.pid_generation = None
 
-    def verify(self):
+    def verify(self, allow_missing=False):
         c = inspect_container(self.cid)
         p = self.config
         if c is None:
+            if allow_missing:
+                return None
             raise ServerLaunchError("Managed container disappeared")
         mounts = {m["Destination"]: (m["Source"], m["RW"]) for m in c["Mounts"]}
         expected = {
@@ -327,6 +375,7 @@ class NInferDocker:
         }
         host = c["HostConfig"]
         ports = host.get("PortBindings", {})
+        expected_ports = {"8080/tcp": [{"HostIp": p.host, "HostPort": str(p.port)}]}
         environment = dict(value.split("=", 1) for value in c["Config"].get("Env", []))
         if (
             c["Id"] != self.cid
@@ -349,7 +398,11 @@ class NInferDocker:
             or host.get("PidMode")
             or host.get("IpcMode") == "host"
             or host.get("RestartPolicy", {}).get("Name") not in ("", "no")
-            or ports != {"8080/tcp": [{"HostIp": p.host, "HostPort": str(p.port)}]}
+            or ports != expected_ports
+            or (
+                c["State"]["Running"]
+                and c.get("NetworkSettings", {}).get("Ports") != expected_ports
+            )
             or c["Config"]["User"] != f"{os.getuid()}:{os.getgid()}"
         ):
             raise ServerLaunchError("Container ID/image/configuration mismatch; preserved")
@@ -391,11 +444,16 @@ class NInferDocker:
         )
 
     def idle(self):
-        r = self.backend()._session.get(
-            self.backend().server_url + "/stats", timeout=15, headers=self.backend()._headers()
-        )
-        r.raise_for_status()
-        stats = r.json()
+        backend = self.backend()
+        try:
+            r = backend._session.get(
+                backend.server_url + "/stats", timeout=15, headers=backend._headers(),
+                allow_redirects=False,
+            )
+            r.raise_for_status()
+            stats = r.json()
+        finally:
+            backend._session.close()
         depth = stats.get("queue", {}).get("depth")
         state = stats.get("scheduler")
         if (
@@ -423,21 +481,23 @@ class NInferDocker:
         if config.adopt_container_id:
             self.cid = config.adopt_container_id
             self.provenance = "administrator_adopted"
-            c = self.verify()
-            if not c["State"]["Running"]:
-                raise ServerLaunchError(
-                    "Adoption requires a live instance; stopped containers preserved"
-                )
-            self.generation = c["State"]["StartedAt"]
-            self.pid_generation = container_process(c["State"]["Pid"], config.command())
-            self.idle()
+            try:
+                c = self.verify()
+                if not c["State"]["Running"]:
+                    raise ServerLaunchError(
+                        "Adoption requires a live instance; stopped containers preserved"
+                    )
+                self.generation = c["State"]["StartedAt"]
+                self.pid_generation = container_process(c["State"]["Pid"], config.command())
+                self.idle()
+            except Exception:
+                self.__init__()
+                raise
             if on_identity:
                 on_identity(self.identity())
         else:
             gpu_clear()
-            with socket.socket() as sock:
-                if sock.connect_ex((config.host, config.port)) == 0:
-                    raise ServerLaunchError("Endpoint occupied; external instance preserved")
+            check_listen_address(config.host, config.port)
             name = "lwb-ninfer-" + uuid.uuid4().hex
             self.cid = docker(
                 "create",
@@ -493,7 +553,8 @@ class NInferDocker:
                 raise ServerLaunchError("NInfer exited during startup; reconcile exact container")
             try:
                 r = backend._session.get(
-                    backend.server_url + "/health", timeout=3, headers=backend._headers()
+                    backend.server_url + "/health", timeout=3, headers=backend._headers(),
+                    allow_redirects=False,
                 )
                 if r.ok and r.json().get("status") == "ok":
                     return backend
@@ -514,21 +575,22 @@ class NInferDocker:
         self.active -= 1
 
     def stop(self, lease_owner):
-        if self.owner != lease_owner or self.active:
+        if self.owner != lease_owner or self.active or not self.cid:
             raise ServerLaunchError("Cannot stop foreign or active NInfer lease")
-        c = self.verify()
-        if c["State"]["Running"]:
+        c = self.verify(allow_missing=True)
+        if c is not None and self.generation is None:
+            raise ServerLaunchError("NInfer startup generation is unconfirmed")
+        if c is not None and c["State"]["Running"]:
             self.idle()
             self.verify()
             docker("stop", "--time", "60", self.cid)
-        if not container_dead(self.identity()):
+        if not container_dead({"container_id": self.cid, "startup_pending": self.generation is None}):
             raise ServerLaunchError("Container stop unconfirmed; lease retained")
         gpu_clear()
         # Never remove an administrator-adopted container or its data.
-        if self.provenance == "workbench_created":
+        if self.provenance == "workbench_created" and self.verify(allow_missing=True) is not None:
             docker("rm", self.cid)
-        self.cid = self.config = self.generation = self.owner = None
-        self.pid_generation = None
+        self.__init__()
         return True
 
     def acknowledge_dead(self, owner):
@@ -564,25 +626,83 @@ class EngineManager:
         self.ninfer = NInferDocker()
         from .strata import StrataService
         self.strata = StrataService()
+        self.script = GenericScriptService()
+        self.external = ExternalService()
         self.current = llama
         self.config = None
 
         self.coordinate_gpu = False
+        self._runtime_observation = None
+
+    def refresh_runtime(self, identity):
+        """Refresh manager-backed identities away from request and queue threads."""
+        from .strata import strata_observation
+
+        if not identity:
+            return
+        kind = identity.get("kind")
+        if kind == "docker":
+            state = container_observation(identity)
+        elif kind == "strata":
+            state = strata_observation(identity)
+        else:
+            return
+        self._runtime_observation = (identity, state, time.monotonic())
+
+    def runtime_observation(self, identity):
+        """Return the recorded instance's state without waiting on an adapter."""
+        if not identity:
+            return "unknown"
+        kind = identity.get("kind")
+        if kind == "script":
+            return process_observation(identity)
+        if kind in {"docker", "strata"}:
+            pid_generation = identity.get("pid_generation")
+            if pid_generation and process_observation(pid_generation) == "stopped":
+                return "stopped"
+            sample = self._runtime_observation
+            if sample and sample[0] == identity and time.monotonic() - sample[2] <= 10:
+                return sample[1]
+            return "unknown"
+        state = process_observation(identity)
+        if state != "unknown" or identity.get("start_ticks"):
+            return state
+        # On Windows, the original child handle remains authoritative. This
+        # fallback cannot observe a process from a former worker.
+        child = getattr(self.llama, "_process", None)
+        if (
+            self.current is self.llama and child is not None and child.pid == identity.get("pid")
+            and identity.get("instance_token")
+            and identity["instance_token"] == getattr(self.llama, "_instance_token", None)
+        ):
+            return "running" if child.poll() is None else "stopped"
+        return "unknown"
 
     def coordinated(self):
         return self.coordinate_gpu or bool(getattr(self.config, "switch_lock", ""))
 
-    def llama_idle(self):
+    def llama_idle(self, lease_owner):
         if self.current is not self.llama or not self.coordinated():
             return
-        if not self.llama.status().get("pid"):
+        status = self.llama.status()
+        if not status.get("pid") or status.get("running") is False:
             return
+        if status.get("lease_owner", lease_owner) != lease_owner:
+            raise ServerLaunchError("Cannot inspect the endpoint of a foreign llama.cpp lease")
         backend = ServerBackend(
             server_url=self.llama._endpoint(self.config),
             api_key_env=getattr(self.config, "api_key_env", ""),
         )
         try:
-            response = backend._session.get(backend.server_url + "/slots", timeout=10)
+            if sys.platform.startswith("linux") and hasattr(self.llama, "_process"):
+                from .services import owns_listener
+
+                url = urlsplit(backend.server_url)
+                if owns_listener(status["pid"], url.hostname, url.port) is not True:
+                    raise ServerLaunchError("llama.cpp listening socket ownership is unconfirmed")
+            response = backend._session.get(
+                backend.server_url + "/slots", timeout=10, allow_redirects=False,
+            )
             response.raise_for_status()
             slots = response.json()
             if not isinstance(slots, list) or not slots or any(
@@ -596,13 +716,13 @@ class EngineManager:
             backend._session.close()
 
     def begin_request(self, lease_owner):
-        self.llama_idle()
+        self.llama_idle(lease_owner)
         return self.current.begin_request(lease_owner)
 
     @staticmethod
     def prepare(config):
         from .strata import StrataProfile
-        if isinstance(config, (NInferProfile, StrataProfile)):
+        if isinstance(config, (NInferProfile, StrataProfile, ServiceProfile)):
             return config
         alias = getattr(config, "model_alias", "")
         return replace(
@@ -616,14 +736,20 @@ class EngineManager:
         from .strata import StrataProfile
         if isinstance(config, StrataProfile):
             return self.strata
+        if isinstance(config, ServiceProfile):
+            return self.script if config.managed else self.external
         return self.ninfer if isinstance(config, NInferProfile) else self.llama
 
     def is_running_for(self, config):
         return self.current is self.adapter(config) and self.current.is_running_for(config)
 
     def start(self, config, **kwargs):
+        if isinstance(config, ServiceProfile) and not config.managed:
+            raise ServerLaunchError("An external service has no managed lifecycle")
         self.current = self.adapter(config)
         self.config = config
+        if self.current is self.script and self.coordinated() and not self.current.is_running_for(config):
+            gpu_clear()
         if self.current is self.llama:
             kwargs.pop("on_identity", None)
             if self.coordinated() and not self.current.is_running_for(config):
@@ -644,20 +770,36 @@ class EngineManager:
         return backend
 
     def stop(self, lease_owner):
-        self.llama_idle()
+        self.llama_idle(lease_owner)
         result = self.current.stop(lease_owner=lease_owner)
-        if self.coordinated() and self.current is self.llama:
+        if self.coordinated() and self.current in (self.llama, self.script):
             gpu_clear()
         return result
 
     def identity(self, process_identity, boot_id):
         if self.current is not self.llama:
-            return self.current.identity()
+            identity = self.current.identity()
+            # The launch adapter has just verified the current manager identity.
+            if identity.get("kind") in {"docker", "strata"} and (
+                identity.get("pid") and not identity.get("startup_pending")
+            ):
+                self._runtime_observation = (identity, "running", time.monotonic())
+            return identity
         pid = self.current.status()["pid"]
-        return process_identity(pid) or {"pid": pid, "boot_id": boot_id()}
+        identity = process_identity(pid) or {"pid": pid, "boot_id": boot_id()}
+        token = getattr(self.current, "_instance_token", None)
+        if token:
+            identity["instance_token"] = token
+        return identity
 
-    def snapshot(self, profile, identity):
-        config = self.config
+    def snapshot(self, profile, identity, config=None):
+        config = self.config if config is None else config
+        if isinstance(config, ServiceProfile):
+            return {
+                "engine": config.engine, "profile": profile, "config_fingerprint": fingerprint(config),
+                "logical_context": config.context_size, "weight_identity": {"model_alias": config.model_alias},
+                "binary_identity": {"sha256": None}, "instance": identity, "source": "runtime_probe",
+            }
         return {
             "engine": getattr(config, "engine", "llama.cpp"),
             "profile": profile,
@@ -676,7 +818,7 @@ class EngineManager:
             "source": "runtime_probe",
         }
 
-    def no_instance_created(self):
+    def no_instance_created(self, lease_owner=None):
         # Docker create never starts CUDA work. start is issued only after the
         # full returned ID is bound and durably reported. Unrecorded starts are
         # still quarantined across worker restart, not inferred from this flag.
@@ -684,6 +826,13 @@ class EngineManager:
             return self.ninfer.cid is None
         if self.current is self.strata:
             return self.strata.unit is None
+        if self.current is self.llama:
+            state = self.llama.status()
+            return (
+                state.get("pid") is None
+                or state.get("running") is False
+                or (lease_owner is not None and state.get("lease_owner", lease_owner) != lease_owner)
+            )
         return self.current.status().get("pid") is None
 
     def __getattr__(self, name):

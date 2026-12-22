@@ -291,10 +291,18 @@ class ManagedProfileBackend(ServerBackend):
     def __init__(self, scheduler, profile):
         config = scheduler.profiles[profile]
         host = f"[{config.host}]" if ":" in config.host else config.host
-        super().__init__(f"http://{host}:{config.port}", api_key_env=getattr(config, "api_key_env", ""),
-                         label="managed profile: " + profile, context_size=config.context_size,
-                         model_path=config.model_path, strict_transport=True,
-                         owned_by_workbench=True, release_managed=scheduler.release_workflow)
+        managed = getattr(config, "managed", True)
+        super().__init__(
+            getattr(config, "base_url", f"http://{host}:{config.port}"),
+            api_key_env=getattr(config, "api_key_env", ""),
+            label=("managed profile: " if managed else "external profile: ") + profile,
+            model_name=getattr(config, "model_alias", ""),
+            context_size=config.context_size,
+            model_path=getattr(config, "model_path", ""),
+            strict_transport=True,
+            owned_by_workbench=managed,
+            release_managed=(lambda: scheduler.release_workflow(profile)) if managed else None,
+        )
         self.scheduler = scheduler
         self.profile = profile
 

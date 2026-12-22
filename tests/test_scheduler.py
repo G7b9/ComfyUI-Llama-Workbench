@@ -227,6 +227,72 @@ def test_distinct_caller_lease_is_released_only_after_completion(scheduler):
     assert scheduler.server.stops == 1
 
 
+def run_next_operation(scheduler):
+    item, _ = scheduler.queue.get()
+    return scheduler.run(item[2]["1"]["inputs"]["request_id"])
+
+
+def test_preload_reuses_generation_and_status_does_not_extend_idle(scheduler, monkeypatch):
+    monkeypatch.setattr(scheduler, "_model_metadata", lambda config, backend: ("test", 8192, {}))
+    monkeypatch.setattr(scheduler.engine, "runtime_observation", lambda identity: "running")
+    assert scheduler.runtime_snapshot()["resident_profile"] is None
+    load = scheduler.submit_operation("admin", "text", "load")
+    assert scheduler.submit_operation("admin", "text", "load") == load
+    assert scheduler.runtime_snapshot()["profile_states"]["text"] == "waiting"
+    first = run_next_operation(scheduler)
+    assert first["state"] == "ready"
+    scheduler.submit_operation("admin", "text", "load", "recheck")
+    assert run_next_operation(scheduler)["result"] == first["result"]
+    scheduler.submit("inference-client", "text", PAYLOAD, "after-load")
+    run_next_operation(scheduler)
+    assert scheduler.server.pid == 11 and scheduler.server.stops == 0
+    last_used = scheduler.last_used
+    runtime = scheduler.runtime_snapshot()
+    assert runtime["resident_profile"] == "text"
+    assert runtime["instance_id"] == first["result"]["instance_id"]
+    assert runtime["idle_remaining_seconds"] > 0 and scheduler.last_used == last_used
+    monkeypatch.setattr(scheduler.engine, "runtime_observation", lambda identity: "stopped")
+    assert scheduler.runtime_snapshot()["resident_profile"] is None
+    assert scheduler.runtime_snapshot()["profile_states"]["text"] == "stopped"
+
+
+def test_unload_follows_active_request_and_targets_original_instance(scheduler, monkeypatch):
+    from lwb.scheduler import LifecycleConflict
+
+    monkeypatch.setattr(scheduler, "_model_metadata", lambda config, backend: ("test", 8192, {}))
+    scheduler.submit_operation("admin", "text", "load")
+    old = run_next_operation(scheduler)["result"]["instance_id"]
+
+    with scheduler.gpu:
+        with pytest.raises(LifecycleConflict, match="in use"):
+            scheduler.submit_operation("admin", "text", "unload", "old", "if_idle")
+        unload = scheduler.submit_operation("admin", "text", "unload", "old", "when_idle")
+        assert unload["state"] == "queued" and scheduler.server.stops == 0
+        scheduler.release()  # an earlier graph released the old model
+        scheduler._start_managed("text", scheduler.engine.prepare(scheduler.profiles["text"]), "preload", "admin")
+    assert scheduler._instance["id"] != old
+    assert run_next_operation(scheduler)["result"] == {"released": False}
+    assert scheduler.server.stops == 1
+    scheduler.submit_operation("admin", "text", "unload", "new", "if_idle")
+    assert run_next_operation(scheduler)["result"] == {"released": True}
+    assert scheduler.submit_operation("admin", "text", "unload", mode="when_idle")["result"] == {"released": False}
+
+
+def test_distinct_loads_share_native_queue_and_recover_without_replay(scheduler, monkeypatch):
+    monkeypatch.setattr(scheduler, "_model_metadata", lambda config, backend: ("test", 8192, {}))
+    scheduler.profiles["other"] = ServerLaunchConfig("llama-server", "other.gguf")
+    scheduler.submit_operation("admin", "text", "load", "first")
+    second = scheduler.submit_operation("admin", "other", "load", "second")
+    assert len(scheduler.queue.queue) == 2
+    assert run_next_operation(scheduler)["profile"] == "text"
+    assert run_next_operation(scheduler)["profile"] == "other"
+    assert scheduler.server.stops == 1
+    pending = scheduler.submit_operation("admin", "text", "load", "third")
+    scheduler.journal.recover()
+    assert scheduler.operation("admin", second["operation_id"])["state"] == "ready"
+    assert scheduler.operation("admin", pending["operation_id"])["state"] == "result_unknown"
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -467,6 +533,7 @@ def test_http_routes_submit_query_cancel_and_enforce_auth(tmp_path, monkeypatch,
     profiles.write_text(json.dumps({"text": {"binary_path": "unused", "model_path": "unused"}}))
     monkeypatch.setenv("LWB_PROFILES_FILE", str(profiles))
     monkeypatch.setenv("LWB_API_TOKEN", "test-secret")
+    monkeypatch.setenv("LWB_ADMIN_TOKEN", "test-admin-secret")
     monkeypatch.delenv("LWB_API_TOKENS_JSON", raising=False)
     instance = SimpleNamespace(
         routes=web.RouteTableDef(), app=web.Application(), prompt_queue=Queue()
@@ -493,6 +560,28 @@ def test_http_routes_submit_query_cancel_and_enforce_auth(tmp_path, monkeypatch,
             response = await client.get("/lwb/v1/status")
             assert response.status == 403
             headers = {"Authorization": "Bearer test-secret"}
+            admin = {"Authorization": "Bearer test-admin-secret"}
+            directory = await client.get("/lwb/v1/profiles", headers=headers)
+            assert directory.status == 200
+            entry, = (await directory.json())["profiles"]
+            assert entry["id"] == "text" and entry["runtime_state"] == "stopped"
+            assert (await client.get("/lwb/v1/profiles/missing", headers=headers)).status == 404
+            status = await (await client.get("/lwb/v1/status", headers=headers)).json()
+            assert status["runtime"]["resident_profile"] is None and status["profiles"] == ["text"]
+            unload_url = "/lwb/v1/profiles/text/unload"
+            assert (await client.post(unload_url, headers=headers)).status == 403
+            assert (await client.post(unload_url, headers={**admin, "Origin": "http://localhost"})).status == 403
+            lifecycle_body = {"request_id": "http-unload", "mode": "if_idle", "wait": True}
+            unload = await client.post(unload_url, headers=admin, json=lifecycle_body)
+            assert unload.status == 200
+            op_url = unload.headers["Location"]
+            assert (await unload.json())["result"] == {"released": False}
+            assert (await client.get(op_url, headers=headers)).status == 403
+            assert (await client.get(op_url, headers=admin)).status == 200
+            reused = await client.post(unload_url, headers=admin, json=lifecycle_body)
+            assert reused.headers["Location"] == op_url
+            assert (await client.post(unload_url, headers=admin, json={"stop_script": "/bin/sh"})).status == 400
+            assert not instance.prompt_queue.queue
             body = {"request_id": "http-1", "profile": "text", "payload": PAYLOAD}
             response = await client.post("/lwb/v1/requests", json=body, headers=headers)
             assert response.status == 202

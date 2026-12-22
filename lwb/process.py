@@ -7,12 +7,17 @@ import os
 import re
 import shlex
 import shutil
+import signal
+import socket
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
+import uuid
 
 import requests
 
@@ -25,6 +30,65 @@ class ServerLaunchError(RuntimeError):
 
 class ServerStartupTimeout(ServerLaunchError):
     """Readiness deadline expired; the child may still be loading the model."""
+
+
+def check_listen_address(host: str, port: int) -> None:
+    """Ask the OS whether the configured addresses can bind this TCP port."""
+    host = host.strip().strip("[]")
+    try:
+        addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        for family, kind, protocol, _, address in addresses:
+            with socket.socket(family, kind, protocol) as probe:
+                if os.name == "nt":
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                else:
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                probe.bind(address)
+    except OSError as exc:
+        raise ServerLaunchError(
+            "Configured listen address is unavailable or occupied by a process "
+            "not owned by this Workbench session"
+        ) from exc
+
+
+def process_identity(pid: int) -> dict | None:
+    """Read a Linux process generation while it can still be identified."""
+    if type(pid) is not int or pid <= 0:
+        return None
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return None
+    if not boot or len(stat) < 20 or stat[0] in {"Z", "X"}:
+        return None
+    return {"pid": pid, "start_ticks": stat[19], "boot_id": boot}
+
+
+def process_observation(identity: dict) -> str:
+    """Observe the recorded generation without a lock, network call or command."""
+    pid = identity.get("pid")
+    if type(pid) is not int or pid <= 0 or not identity.get("start_ticks"):
+        return "unknown"
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return "unknown"
+    if not boot or identity.get("boot_id") in {None, "", "unknown"}:
+        return "unknown"
+    if identity["boot_id"] != boot:
+        return "stopped"
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    except FileNotFoundError:
+        return "stopped"
+    except (OSError, IndexError):
+        return "unknown"
+    if len(stat) < 20:
+        return "unknown"
+    if stat[0] in {"Z", "X"} or stat[19] != identity["start_ticks"]:
+        return "stopped"
+    return "running"
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +167,8 @@ class OwnedServer:
         self._session = requests.Session()
         self._session.trust_env = False
         self._process: subprocess.Popen[str] | None = None
+        self._instance_token: str | None = None
+        self._pidfd: int | None = None
         self._config_fingerprint = ""
         self._config: ServerLaunchConfig | None = None
         self._binary = ""
@@ -212,36 +278,17 @@ class OwnedServer:
 
     @staticmethod
     def _endpoint(config: ServerLaunchConfig) -> str:
-        host = config.host.strip()
-        if host in {"0.0.0.0", "::"}:
-            host = "127.0.0.1"
+        host = config.host.strip().strip("[]")
+        host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
         if ":" in host:
             host = f"[{host}]"
         return normalize_server_url(f"http://{host}:{config.port}")
 
-    @classmethod
-    def _endpoint_responds(cls, config: ServerLaunchConfig) -> bool:
-        """Return whether an already-running compatible server answers here.
-
-        This check is deliberately used only before spawning a new process.
-        A server found this way is *not* ours: adopting it would make a later
-        auto-unload claim to release VRAM while leaving that process alive.
-        """
-
-        url = cls._endpoint(config)
-        for path in ("/health", "/v1/models", "/props"):
-            try:
-                with requests.Session() as session:
-                    session.trust_env = False
-                    response = session.get(url + path, timeout=0.75)
-                if response.status_code < 500:
-                    return True
-            except requests.RequestException:
-                pass
-        return False
-
     def _wait_ready(self, config: ServerLaunchConfig, seconds: float) -> str:
+        from .services import owns_listener
+
         url = self._endpoint(config)
+        host = urlsplit(url).hostname
         deadline = time.monotonic() + seconds
         probe_paths = ("/health", "/v1/models", "/props")
         while time.monotonic() < deadline:
@@ -250,12 +297,20 @@ class OwnedServer:
                     self._log_thread.join(timeout=2)
                 tail = "\n".join(self._logs[-20:]) or "no server output"
                 raise ServerLaunchError(f"llama-server exited during startup.\n{tail}")
+            pid = getattr(self._process, "pid", None)
+            if (
+                pid is not None
+                and sys.platform.startswith("linux")
+                and owns_listener(pid, host, config.port) is not True
+            ):
+                time.sleep(0.25)
+                continue
             for path in probe_paths:
                 try:
-                    response = self._session.get(url + path, timeout=1.5)
+                    response = self._session.get(url + path, timeout=1.5, allow_redirects=False)
                     if path == "/health" and response.status_code == 503:
                         break  # /models may already return 200 while weights are loading
-                    if response.status_code == 200:
+                    if response.status_code == 200 and self.is_running:
                         self._capture_startup_logs = False
                         return url
                 except requests.RequestException:
@@ -321,7 +376,7 @@ class OwnedServer:
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")
         with self._lock:
-            if self.is_running and (self._lease_owner != lease_owner or self._active_requests):
+            if self._active_requests or (self.is_running and self._lease_owner != lease_owner):
                 raise ServerLaunchError("Owned process belongs to another lease or is busy")
             self._lease_owner = lease_owner
             binary = _resolve_binary(config.binary_path)
@@ -332,18 +387,11 @@ class OwnedServer:
                 except ServerLaunchError as exc:
                     self._raise_after_failed_start(exc, retain_on_timeout)
                 return self._make_backend(url, config, timeout_seconds)
-            if self.is_running:
+            if self._process is not None:
                 self.stop(lease_owner=lease_owner)
             # cleanup_previous_server remains an inert compatibility input.
             # Executable names and ports never establish process ownership.
-            endpoint = self._endpoint(config)
-            if self._endpoint_responds(config):
-                raise ServerLaunchError(
-                    f"A llama-server is already responding at {endpoint}, but it is not owned by this "
-                    "Workbench session. Refusing to adopt it because auto_unload could not safely stop it. "
-                    "Stop the existing server that owns this port, or use Llama Workbench Connection if it "
-                    "is intentionally managed outside Workbench."
-                )
+            check_listen_address(config.host, config.port)
             self._probe(binary)
             if validate_custom_options:
                 self._check_custom_options(binary, config.extra_args)
@@ -367,6 +415,12 @@ class OwnedServer:
             except OSError as exc:
                 raise ServerLaunchError(f"Failed to start llama-server: {exc}") from exc
             self._process = process
+            self._instance_token = uuid.uuid4().hex
+            if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+                try:
+                    self._pidfd = os.pidfd_open(process.pid)
+                except OSError:
+                    self._pidfd = None
             self._config = config
             self._config_fingerprint = fingerprint
             self._binary = binary
@@ -414,21 +468,36 @@ class OwnedServer:
             if process is None:
                 return False
             if process.poll() is None:
-                process.terminate()
+                self._signal_process(process, signal.SIGTERM)
                 try:
                     process.wait(timeout=8)
                 except subprocess.TimeoutExpired:
-                    process.kill()
+                    self._signal_process(process, getattr(signal, "SIGKILL", None))
                     process.wait(timeout=4)
             if self._log_thread is not None:
                 self._log_thread.join(timeout=2)
+            if self._pidfd is not None:
+                os.close(self._pidfd)
+                self._pidfd = None
             self._process = None
+            self._instance_token = None
             self._config_fingerprint = ""
             self._config = None
             self._binary = ""
             self._command = []
             self._started_at = None
             return True
+
+    def _signal_process(self, process, signum):
+        if self._pidfd is not None:
+            try:
+                signal.pidfd_send_signal(self._pidfd, signum)
+            except ProcessLookupError:
+                pass
+        elif signum == signal.SIGTERM:
+            process.terminate()
+        else:
+            process.kill()
 
     def status(self) -> dict[str, Any]:
         with self._lock:

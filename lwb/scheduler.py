@@ -6,6 +6,7 @@ provides FIFO arbitration with image graphs for the entire inference lifetime.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 import hashlib
 import heapq
@@ -24,17 +25,24 @@ import uuid
 
 import requests
 
+from .backend import ServerBackend
 from .structured import (StructuredOutputError, check_local_schema, prepare, validate_response, walk, pointer)
-from .process import OWNED_SERVER, ServerLaunchConfig, ServerLaunchError, ServerStartupTimeout
-from .engines import EngineManager, ExecutionGate, NInferProfile, container_dead, fingerprint, gpu_clear, GPUOccupied, gpu_occupants
+from .process import OWNED_SERVER, ServerLaunchConfig, ServerLaunchError, ServerStartupTimeout, process_identity, process_observation
+from .engines import EngineManager, ExecutionGate, NInferProfile, container_dead, gpu_clear, GPUOccupied, gpu_occupants, verify_model_metadata
 from .strata import StrataProfile, strata_dead
+from .services import ServiceProfile, parse_service_profiles, probe_model, script_observation
 
 NODE = "LlamaWorkbench_QueuedText"
 TERMINAL = {"completed", "failed", "cancelled", "result_unknown"}
+OP_TERMINAL = TERMINAL | {"ready"}
 
 
 class CancelledBeforeInference(Exception):
     """Targeted cancellation observed before any generation submission."""
+
+
+class LifecycleConflict(ValueError):
+    pass
 
 
 class CapabilityError(ValueError):
@@ -226,9 +234,17 @@ def load_profiles():
     if not isinstance(raw, dict):
         raise ValueError("LWB_PROFILES_FILE must contain an object")
     profiles = {}
+    if set(raw) == {"services", "profiles"} and all(
+        isinstance(group, dict) and all(isinstance(item, dict) for item in group.values())
+        for group in raw.values()
+    ):
+        profiles = parse_service_profiles(raw["services"], raw["profiles"])
+        raw = raw["profiles"]
     from .process import _parse_extra_args
 
     for name, value in raw.items():
+        if name in profiles:
+            continue
         if not isinstance(value, dict):
             raise ValueError("profile must be an object")
         if value.get("engine") == "strata":
@@ -287,15 +303,6 @@ def boot_id():
         return "unknown"
 
 
-def process_identity(pid):
-    try:
-        # comm may contain spaces and parentheses.
-        stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-        return {"pid": pid, "start_ticks": stat[19], "boot_id": boot_id()}
-    except (OSError, IndexError):
-        return None
-
-
 def definitely_dead(identity):
     if not identity:
         return False
@@ -303,21 +310,12 @@ def definitely_dead(identity):
         return strata_dead(identity)
     if identity.get("kind") == "docker":
         return container_dead(identity)
+    if identity.get("kind") == "script":
+        return script_observation(identity) == "stopped"
     boot = boot_id()
-    if boot != "unknown" and identity.get("boot_id") != boot:
+    if boot != "unknown" and identity.get("boot_id") not in (None, "unknown", boot):
         return True
-    if identity.get("pid") and identity.get("start_ticks"):
-        now = process_identity(identity["pid"])
-        return (
-            now is not None
-            and now != identity
-            or (
-                now is None
-                and not Path(f"/proc/{identity['pid']}").exists()
-                and Path("/proc/self/stat").exists()
-            )
-        )
-    return False
+    return process_observation(identity) == "stopped"
 
 
 class Journal:
@@ -350,7 +348,7 @@ class Journal:
             )
             return record
 
-    def create(self, request_id, owner, digest, compatible_digests=()):
+    def create(self, request_id, owner, digest, compatible_digests=(), initial=None):
         with self.lock, self.db:
             row = self.db.execute(
                 "SELECT owner,digest,record FROM requests WHERE id=?", (request_id,)
@@ -366,6 +364,8 @@ class Journal:
                 updated_at=time.time(),
                 cancel_requested=False,
             )
+            if initial:
+                record.update(initial)
             self.db.execute(
                 "INSERT INTO requests VALUES (?,?,?,?)",
                 (request_id, owner, digest, canonical(record)),
@@ -386,7 +386,8 @@ class Journal:
         with self.lock:
             for (rid,) in self.db.execute("SELECT id FROM requests").fetchall():
                 record = self.get(rid)
-                if record["state"] not in TERMINAL:
+                terminal = OP_TERMINAL if record.get("operation") else TERMINAL
+                if record["state"] not in terminal:
                     self.update(
                         rid,
                         state="result_unknown",
@@ -421,9 +422,100 @@ class Scheduler:
         self.queue = None
         self.last_used = 0.0
         self.lease_owner = None
-        self.blocked = bool(journal.meta("lease"))
+        prior_lease = journal.meta("lease")
+        self.blocked = bool(prior_lease)
+        self._instance = None
+        self._activity = None
+        self._active_operation = None
+        self._profile_errors = set()
+        self._prior_profile = prior_lease.get("profile") if prior_lease else None
         journal.recover()
         self.reconcile()
+
+    def runtime_snapshot(self):
+        instance = self._instance
+        activity = self._activity
+        waiting = self.gpu_wait
+        with self.lock:
+            pending = [job[1] for job in self.payloads.values()]
+        states = {name: "unknown" for name, config in self.profiles.items()
+                  if not getattr(config, "managed", True)}
+        states.update({name: "error" for name in self._profile_errors.copy()})
+        states.update({name: "waiting" for name in pending})
+        resident = None
+        remaining = None
+        timeout = self.idle_seconds
+        if self._prior_profile and self.blocked:
+            states[self._prior_profile] = "unknown"
+        if activity:
+            states[activity[0]] = activity[1]
+        if waiting and waiting.get("profile"):
+            states[waiting["profile"]] = "waiting"
+        if instance:
+            profile = instance["profile"]
+            phase = instance["phase"]
+            auto_unload, timeout = self._idle_policy(profile)
+            observed = self.engine.runtime_observation(instance["identity"])
+            if phase == "unloading":
+                states[profile] = phase
+            elif self.blocked or (phase == "resident" and observed == "unknown"):
+                states[profile] = "unknown"
+            elif observed == "stopped":
+                states[profile] = "stopped"
+            elif phase == "resident":
+                resident = profile
+                states[profile] = "busy" if activity == (profile, "busy") else "resident"
+                if auto_unload and not self.gpu.depth and self.last_used:
+                    remaining = round(max(0, timeout - (time.monotonic() - self.last_used)), 1)
+            else:
+                states[profile] = phase
+        active_profile = activity[0] if activity else waiting.get("profile") if waiting else None
+        current_profile = active_profile or (instance and instance["profile"]) or self._prior_profile
+        config = self.profiles.get(current_profile)
+        state = states.get(active_profile) or (states.get(current_profile) if instance else None)
+        return {
+            "state": "unknown" if self.blocked and not active_profile else state or ("waiting" if pending or waiting else "idle"),
+            "resident_profile": resident,
+            "instance_id": instance["id"] if resident else None,
+            "active_profile": active_profile,
+            "engine": getattr(config, "engine", "llama.cpp") if config else None,
+            "managed": getattr(config, "managed", True) if config else None,
+            "active_requests": int(bool(activity and activity[1] == "busy")),
+            "queued_requests": len(pending),
+            "idle_timeout_seconds": timeout,
+            "idle_remaining_seconds": remaining,
+            "block_reason": "gpu_quarantined" if self.blocked else ("waiting_for_gpu" if waiting else None),
+            "profile_states": states,
+        }
+
+    def refresh_runtime(self):
+        instance = self._instance
+        if instance:
+            self.engine.refresh_runtime(instance["identity"])
+
+    def _idle_policy(self, profile):
+        config = self.profiles.get(profile)
+        timeout = getattr(config, "idle_timeout", None)
+        return getattr(config, "auto_unload", True), self.idle_seconds if timeout is None else timeout
+
+    def _clear_lease(self):
+        self.lease_owner = None
+        self._instance = None
+        self._prior_profile = None
+        self.journal.meta("lease", None)
+        self.gpu.unpin()
+
+    def _acknowledge_dead_instance(self):
+        instance = self._instance
+        if not instance or self.engine.runtime_observation(instance["identity"]) != "stopped":
+            return False
+        try:
+            self.engine.acknowledge_dead(self.lease_owner)
+        except Exception:
+            self.blocked = True
+            raise
+        self._clear_lease()
+        return True
 
     def reconcile(self):
         if not self.gpu.acquire(blocking=False):
@@ -440,10 +532,8 @@ class Scheduler:
             if self.blocked and lease and definitely_dead(lease.get("identity")):
                 if self.lease_owner:
                     self.engine.acknowledge_dead(self.lease_owner)
-                    self.lease_owner = None
-                self.journal.meta("lease", None)
+                self._clear_lease()
                 self.blocked = False
-                self.gpu.unpin()
             elif self.blocked:
                 self.gpu.pin()
             return {"blocked": self.blocked, "lease": self.journal.meta("lease")}
@@ -453,7 +543,9 @@ class Scheduler:
     def submit(self, owner, profile, payload, request_id=None, count_only=False):
         if profile not in self.profiles:
             raise ValueError("unknown administrator profile")
-        validate_payload(payload, allow_media=isinstance(self.profiles[profile], (NInferProfile, StrataProfile)))
+        config = self.profiles[profile]
+        validate_payload(payload, allow_media=isinstance(config, (NInferProfile, StrataProfile))
+                         or (isinstance(config, ServiceProfile) and config.vision is True))
         rid = str(uuid.uuid4()) if request_id is None else request_id
         if not isinstance(rid, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", rid):
             raise ValueError("invalid request_id")
@@ -468,30 +560,30 @@ class Scheduler:
             full_key.append("count_tokens")
         full_digest = hashlib.sha256(canonical(full_key).encode()).hexdigest()
         with self.lock:
-            record, created = self.journal.create(rid, owner, digest, (full_digest,))
+            record, created = self.journal.create(rid, owner, digest, (full_digest,),
+                                                  initial={"profile": profile, "count_only": count_only})
             if not created:
                 return record
-            if self.blocked:
-                return self.journal.update(rid, state="failed", error={"kind": "gpu_quarantined"})
+            if self.blocked and getattr(config, "resource_group", None) != "remote":
+                return self.journal.update(rid, state="failed", profile=profile, count_only=count_only, error={"kind": "gpu_quarantined"})
             if self.queue is None:
-                return self.journal.update(rid, state="failed", error={"kind": "queue_unavailable"})
-            self.payloads[rid] = (owner, profile, json.loads(canonical(payload)))
-            prompt = {"1": {"class_type": NODE, "inputs": {"request_id": rid}}}
-            # Append after ALL currently pending native jobs, even explicit priorities.
-            # One text job per queue item bounds a continuous text batch at one
-            # once an image is waiting. Never monopolize the worker with a batch.
-            with self.queue.mutex:
-                priority = max([0] + [item[0] + 1 for item in self.queue.queue])
-                self.journal.update(rid, state="queued", prompt_id="lwb-" + rid, profile=profile, count_only=count_only)
-                try:
-                    self.queue.put((priority, "lwb-" + rid, prompt, {}, ["1"], {}))
-                except Exception:
-                    self.payloads.pop(rid, None)
-                    self.journal.update(
-                        rid, state="result_unknown", error={"kind": "enqueue_uncertain"}
-                    )
-                    raise
+                return self.journal.update(rid, state="failed", profile=profile, count_only=count_only, error={"kind": "queue_unavailable"})
+            self._enqueue(rid, owner, profile, json.loads(canonical(payload)))
             return self.journal.get(rid)
+
+    def _enqueue(self, rid, owner, profile, payload):
+        self.payloads[rid] = (owner, profile, payload)
+        prompt = {"1": {"class_type": NODE, "inputs": {"request_id": rid}}}
+        # Append after all currently pending native jobs, even explicit priorities.
+        with self.queue.mutex:
+            priority = max([0] + [item[0] + 1 for item in self.queue.queue])
+            self.journal.update(rid, state="queued", prompt_id="lwb-" + rid)
+            try:
+                self.queue.put((priority, "lwb-" + rid, prompt, {}, ["1"], {}))
+            except Exception:
+                self.payloads.pop(rid, None)
+                self.journal.update(rid, state="result_unknown", error={"kind": "enqueue_uncertain"})
+                raise
 
     def cancel(self, owner, rid):
         with self.lock:
@@ -508,42 +600,147 @@ class Scheduler:
             mode = "wait_for_start" if record["state"] == "starting" else "drain_in_flight"
             return self.journal.update(rid, cancel_requested=True, cancellation=mode)
 
+    def operation(self, owner, operation_id):
+        if not re.fullmatch(r"[a-f0-9]{64}", operation_id):
+            raise KeyError(operation_id)
+        record = self.journal.get("@" + operation_id, owner)
+        return {key: record[key] for key in (
+            "operation_id", "operation", "profile", "mode", "state", "created_at", "updated_at", "result", "error",
+        ) if key in record}
+
+    def submit_operation(self, owner, profile, action, request_id=None, mode=None):
+        config = self.profiles[profile]
+        if not getattr(config, "managed", True):
+            raise LifecycleConflict("external service lifecycle is managed independently")
+        if request_id is not None and (not isinstance(request_id, str)
+                                       or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", request_id)):
+            raise ValueError("invalid request_id")
+        key = [action, profile, mode]
+        digest = hashlib.sha256(canonical(key).encode()).hexdigest()
+        with self.lock:
+            if action == "load" and request_id is None:
+                for queued_id, (job_owner, job_profile, job_payload) in self.payloads.items():
+                    if (job_owner, job_profile, job_payload) == (owner, profile, "load"):
+                        return self.operation(owner, queued_id[1:])
+                active = self._active_operation
+                if active and active[1:] == (owner, profile, "load"):
+                    return self.operation(owner, active[0][1:])
+            operation_id = hashlib.sha256(canonical([owner, request_id or str(uuid.uuid4())]).encode()).hexdigest()
+            rid = "@" + operation_id
+            try:
+                self.journal.get(rid, owner)
+            except KeyError:
+                instance = self._instance
+                target = instance["id"] if instance and instance["profile"] == profile else None
+                if action == "unload" and mode == "if_idle" and target and self.gpu.depth:
+                    raise LifecycleConflict("model is in use or changing state")
+            else:
+                target = None  # Existing operation keeps its original instance target.
+            record, created = self.journal.create(rid, owner, digest, initial={
+                "operation_id": operation_id, "operation": action, "profile": profile,
+                "mode": mode, "target_instance_id": target,
+            })
+            if created:
+                if self.blocked:
+                    self.journal.update(rid, state="failed", error={"kind": "gpu_quarantined"})
+                elif action == "unload" and target is None:
+                    self.journal.update(rid, state="completed", result={"released": False})
+                elif self.queue is None:
+                    self.journal.update(rid, state="failed", error={"kind": "queue_unavailable"})
+                else:
+                    self._enqueue(rid, owner, profile, action)
+            return self.operation(owner, operation_id)
+
+    def job_resource_group(self, rid):
+        if not rid:
+            return None
+        record = self.journal.get(rid)
+        config = self.profiles.get(record.get("profile"))
+        return config.resource_group if isinstance(config, ServiceProfile) and not config.managed else None
+
+    def run_operation(self, rid, owner, profile, action, record):
+        backend = None
+        try:
+            if self.blocked:
+                raise ServerLaunchError("GPU lease quarantined")
+            if action == "unload":
+                instance = self._instance
+                if not instance or instance["id"] != record["target_instance_id"]:
+                    return self.journal.update(rid, state="completed", result={"released": False})
+                self.journal.update(rid, state="unloading")
+                self.release()
+                return self.journal.update(rid, state="completed", result={"released": True})
+            config = self.engine.prepare(self.profiles[profile])
+            prior = self._instance
+            backend, _ = self._start_managed(profile, config, "preload", owner, rid, explicit=True)
+            try:
+                self._model_metadata(config, backend)
+            except Exception:
+                self._instance = {**self._instance, "phase": "unknown"}
+                if not prior or prior["id"] != self._instance["id"]:
+                    try:
+                        self.release()
+                    except Exception:
+                        logging.warning("[Llama Workbench] Failed to release an unverified instance")
+                raise
+            self._mark_resident()
+            return self.journal.update(rid, state="ready", result={"instance_id": self._instance["id"]})
+        except Exception as exc:
+            if isinstance(exc, ServerStartupTimeout):
+                self.blocked = True
+            self._handle_start_failure(profile)
+            return self.journal.update(rid, state="failed", error={
+                "kind": type(exc).__name__, "message": str(exc) if isinstance(exc, (ValueError, ServerLaunchError))
+                else "Lifecycle operation failed",
+                "lease_retained": self.blocked,
+            })
+        finally:
+            if isinstance(backend, ServerBackend):
+                backend._session.close()
+            self._active_operation = None
+            if action == "load":
+                self.last_used = time.monotonic()
+
     def release(self):
         if self.blocked:
             raise RuntimeError(
                 "GPU lease quarantined: reconcile the unknown request before any model load"
             )
         if self.lease_owner:
+            if self._instance:
+                self._instance = {**self._instance, "phase": "unloading"}
             try:
                 self.engine.stop(lease_owner=self.lease_owner)
             except Exception:
                 self.blocked = True
+                if self._instance:
+                    self._instance = {**self._instance, "phase": "unknown"}
                 raise
-            self.lease_owner = None
-            self.journal.meta("lease", None)
-            self.gpu.unpin()
+            self._clear_lease()
 
     def before_graph(self, prompt):
         if self.blocked:
             raise RuntimeError("GPU lease quarantined; no automatic replay or model load")
-        # All other graphs, including hand-submitted image graphs, must release
-        # the managed resident model before executing their first node.
         has_job = any(n.get("class_type") == NODE for n in prompt.values())
         if has_job and len(prompt) != 1:
             raise RuntimeError("Managed text jobs must be standalone queue items")
         if not has_job:
+            client_nodes = {
+                "LlamaWorkbench_Connection", "LlamaWorkbench_Chat", "LlamaWorkbench_ChatSettings",
+                "LlamaWorkbench_ChatDisplay", "LlamaWorkbench_Prompt", "LlamaWorkbench_SkillLoader",
+                "LlamaWorkbench_ManagedProfile", "LlamaWorkbench_Seed", "LoadImage",
+            }
+            pure_client = all(node.get("class_type") in client_nodes for node in prompt.values())
+            used_profiles = [node.get("inputs", {}).get("profile") for node in prompt.values()
+                             if node.get("class_type") == "LlamaWorkbench_ManagedProfile"]
+            instance = self._instance
+            if (pure_client and instance and used_profiles and self.lease_owner in {"preload", "workflow"}
+                    and all(profile == instance["profile"] for profile in used_profiles)):
+                return
             self.release()
-            if self.gpu.filename:
-                # Old Connection remains usable for pure client graphs. It never
-                # authorizes loading an image model beside an external occupant.
-                client_nodes = {
-                    "LlamaWorkbench_Connection", "LlamaWorkbench_Chat", "LlamaWorkbench_ChatSettings",
-                    "LlamaWorkbench_ChatDisplay", "LlamaWorkbench_Prompt", "LlamaWorkbench_SkillLoader",
-                    "LlamaWorkbench_ManagedProfile", "LlamaWorkbench_Seed", "LoadImage",
-                }
-                if any(n.get("class_type") not in client_nodes for n in prompt.values()):
-                    self.release_models()
-                    gpu_clear()
+            if self.gpu.filename and not pure_client:
+                self.release_models()
+                gpu_clear()
 
     def install_queue_fairness(self):
         original_put = self.queue.put
@@ -589,15 +786,19 @@ class Scheduler:
     def wait_for_gpu(self, rid, prompt_id=None):
         """Wait outside the gate, so API submissions and cancellation remain responsive."""
         started = time.monotonic()
+        record = self.journal.get(rid) if rid else {}
+        operation = record.get("operation")
+        terminal = OP_TERMINAL if operation else TERMINAL
+        external = self.job_resource_group(rid)
         try:
             while True:
-                if rid and self.journal.get(rid)["state"] in TERMINAL:
+                if rid and self.journal.get(rid)["state"] in terminal:
                     return False
                 if self.blocked:
                     raise ServerLaunchError("GPU lease quarantined")
                 if self.gpu.acquire(blocking=False):
                     try:
-                        if self.gpu.filename and not self.lease_owner:
+                        if self.gpu.filename and not self.lease_owner and not external and operation != "unload":
                             self.release_models()
                             gpu_clear()
                     except GPUOccupied as exc:
@@ -609,7 +810,7 @@ class Scheduler:
                     else:
                         if rid:
                             with self.lock:
-                                if self.journal.get(rid)["state"] in TERMINAL:
+                                if self.journal.get(rid)["state"] in terminal:
                                     self.gpu.release()
                                     return False
                                 self.journal.update(rid, state="queued", gpu_wait=None)
@@ -618,16 +819,18 @@ class Scheduler:
                     reason = "Shared GPU switch lock held by another process"
                 elapsed = time.monotonic() - started
                 self.gpu_wait = {"prompt_id": prompt_id, "reason": reason, "waiting_seconds": round(elapsed, 1),
+                                 "profile": record.get("profile"),
                                  "occupants": gpu_occupants()}
                 if rid:
                     with self.lock:
-                        if self.journal.get(rid)["state"] in TERMINAL:
+                        if self.journal.get(rid)["state"] in terminal:
                             return False
-                        self.journal.update(rid, state="waiting_for_gpu", gpu_wait=self.gpu_wait)
+                        self.journal.update(rid, state="waiting_resource" if operation else "waiting_for_gpu",
+                                            gpu_wait=self.gpu_wait)
                 if self.gpu_wait_seconds and elapsed >= self.gpu_wait_seconds:
                     if rid:
                         with self.lock:
-                            if self.journal.get(rid)["state"] not in TERMINAL:
+                            if self.journal.get(rid)["state"] not in terminal:
                                 self.payloads.pop(rid, None)
                                 self.journal.update(rid, state="failed", error={"kind": "gpu_wait_timeout", "message": reason})
                     raise ServerLaunchError("GPU wait timeout: " + reason)
@@ -652,46 +855,159 @@ class Scheduler:
         if not self.gpu.acquire(blocking=False):
             return
         try:
+            instance = self._instance
+            auto_unload, timeout = self._idle_policy(instance["profile"] if instance else None)
+            if self._acknowledge_dead_instance():
+                return
             if (
                 not self.blocked
                 and self.lease_owner
-                and time.monotonic() - self.last_used >= self.idle_seconds
+                and auto_unload
+                and time.monotonic() - self.last_used >= timeout
             ):
                 self.release()
         finally:
             self.gpu.release()
 
+    def _start_managed(self, profile, config, preferred_owner, owner, rid=None, *, explicit=False, count_only=False):
+        if self.blocked:
+            raise ServerLaunchError("GPU lease quarantined")
+        self._acknowledge_dead_instance()
+        prior = self._instance
+        reuse = bool(self.lease_owner and (explicit or self.lease_owner in {preferred_owner, "preload"})
+                     and prior and prior["profile"] == profile
+                     and self.engine.is_running_for(config))
+        if isinstance(config, ServiceProfile) and not (reuse or explicit or config.auto_start):
+            raise ServerLaunchError("Automatic startup disabled; load this profile first")
+        if not reuse:
+            if self.lease_owner:
+                self.release()
+            self.release_models()
+            self.lease_owner = preferred_owner
+            self._instance = {"id": uuid.uuid4().hex, "profile": profile, "identity": None, "phase": "starting"}
+        self._profile_errors.discard(profile)
+        self.gpu.pin()
+
+        def identity(value):
+            lease = {"owner": owner, "profile": profile, "instance_id": self._instance["id"], "identity": value}
+            if rid:
+                lease["request_id"] = rid
+            self.journal.meta("lease", lease)
+            self._instance = {**self._instance, "identity": value}
+
+        def identified(value):
+            identity(value)
+            if self._instance["phase"] == "starting":
+                self._instance = {**self._instance, "phase": "loading"}
+                if explicit:
+                    self.journal.update(rid, state="loading")
+            if rid and not explicit:
+                self.journal.update(rid, instance=value, pid=value.get("pid"))
+
+        # Persist the generation before asking an adapter to spawn anything.
+        identity(self._instance["identity"] or {"boot_id": boot_id()})
+        start_options = {}
+        if isinstance(config, StrataProfile):
+            start_options.update(gate_fd=self.gpu.file.fileno(), count_only=count_only)
+        if isinstance(config, ServiceProfile) and self.gpu.file:
+            start_options["gate_fd"] = self.gpu.file.fileno()
+        backend = self.engine.start(
+            config, wait_seconds=getattr(config, "startup_timeout_seconds", 600),
+            timeout_seconds=3600, lease_owner=self.lease_owner, retain_on_timeout=True,
+            validate_custom_options=True, on_identity=identified,
+            on_spawn=lambda pid: identified(process_identity(pid) or {"pid": pid, "boot_id": boot_id()}),
+            **start_options,
+        )
+        identity(self.engine.identity(process_identity, boot_id))
+        if self._instance["phase"] == "starting":
+            self._instance = {**self._instance, "phase": "loading"}
+        if explicit and self._instance["phase"] != "resident":
+            self.journal.update(rid, state="loading")
+        return backend, self.lease_owner
+
+    def _mark_resident(self):
+        if self._instance:
+            self._instance = {**self._instance, "phase": "resident"}
+
+    def _handle_start_failure(self, profile):
+        self._profile_errors.add(profile)
+        if self.blocked or not self._instance or self._instance["profile"] != profile:
+            return
+        if self._instance["phase"] != "resident":
+            if self.engine.no_instance_created(self.lease_owner):
+                self._clear_lease()
+            elif self._instance["phase"] in {"starting", "loading"}:
+                self._instance = {**self._instance, "phase": "error"}
+
     @staticmethod
     def _json(session, base, path, body=None, timeout=30):
         response = (
-            session.get(base + path, timeout=timeout)
+            session.get(base + path, timeout=timeout, allow_redirects=False)
             if body is None
-            else session.post(base + path, json=body, timeout=timeout)
+            else session.post(base + path, json=body, timeout=timeout, allow_redirects=False)
         )
         if not response.ok:
             raise CapabilityError(path, response)
         return response.json()
 
-    def infer(self, backend, payload, on_preflight=lambda info: None):
+    def infer(self, backend, payload, on_preflight=lambda info: None, *, config=None):
         prepared = []
         from .multimodal import has_media
-        info = self.preflight(backend, payload, multimodal=has_media(payload["messages"]), prepared=prepared)
+        info = self.preflight(backend, payload, multimodal=has_media(payload["messages"]), prepared=prepared,
+                              config=config)
         on_preflight(info)
         body = {k: v for k, v in prepared[0].items() if k != "input_tokens"}
         body.update(model=info["model_id"], stream=False)
         # One submission, one endpoint, no compatibility retry under any error.
         response = backend._session.post(
             backend.server_url + "/v1/chat/completions", json=body,
-            timeout=backend.timeout_seconds
+            timeout=backend.timeout_seconds, allow_redirects=False,
         )
         return response, info
 
-    def preflight(self, backend, payload, multimodal=False, prepared=None, count_only=False):
+    def _model_metadata(self, config, backend):
+        if isinstance(config, ServiceProfile):
+            model_id, actual_ctx = probe_model(config, backend)
+            return model_id, actual_ctx, {}
+        models = self._json(backend._session, backend.server_url, "/v1/models")
+        props = self._json(backend._session, backend.server_url, "/props")
+        model_id, actual_ctx = verify_model_metadata(config, models, props, expected_context=backend.context_size)
+        return model_id, actual_ctx, props
+
+    def preflight(self, backend, payload, multimodal=False, prepared=None, count_only=False, config=None):
         session = backend._session  # trust_env=False, including SOCKS proxies
         base = backend.server_url
-        models = self._json(session, base, "/v1/models")
-        props = self._json(session, base, "/props")
-        config = self.engine.config
+        config = self.engine.config if config is None else config
+        try:
+            model_id, actual_ctx, props = self._model_metadata(config, backend)
+        except Exception:
+            if getattr(config, "managed", True) and self._instance:
+                self._instance = {**self._instance, "phase": "unknown"}
+            raise
+        generic = isinstance(config, ServiceProfile)
+        if generic:
+            if (payload.get("response_format") or {}).get("type", "text") != "text":
+                raise StructuredOutputError("Structured decoding is unavailable for this service", backend=config.engine)
+            if multimodal:
+                if config.vision is not True:
+                    raise ValueError("Vision capability is unavailable for this service")
+                from .multimodal import ninfer_count_body
+                ninfer_count_body(payload)
+            if not config.token_count_method or multimodal:
+                if count_only or "input_tokens" in payload:
+                    raise ValueError("Exact input token counting is unavailable for this request")
+                if payload["max_tokens"] > config.context_size:
+                    raise ValueError("max_tokens exceeds the configured context")
+                if prepared is not None:
+                    prepared.append(payload)
+                return {"model_id": model_id, "n_ctx": actual_ctx, "input_tokens": None,
+                        "reserved_tokens": None, "available_output_tokens": None,
+                        "token_counting": {"available": False, "method": None}}
+            if actual_ctx is None:
+                props = self._json(session, base, "/props")
+                actual_ctx = props.get("default_generation_settings", {}).get("n_ctx")
+                if type(actual_ctx) is not int or actual_ctx != config.context_size:
+                    raise ValueError("Service did not confirm the configured context")
         engine_name = props.get("backend") or getattr(config, "engine", "unknown")
         if isinstance(config, StrataProfile):
             engine_name = "strata"
@@ -700,14 +1016,6 @@ class Scheduler:
             binary_sha256=getattr(config, "binary_sha256", None))
         if prepared is not None:
             prepared.append(payload)
-        model_id = models["data"][0]["id"]
-        actual_ctx = props.get("default_generation_settings", {}).get("n_ctx")
-        if type(actual_ctx) is not int or actual_ctx <= 0:
-            raise ValueError("server did not disclose actual n_ctx")
-        if actual_ctx != backend.context_size:
-            raise ValueError(
-                f"actual n_ctx={actual_ctx} differs from requested {backend.context_size}; refusing fallback"
-            )
         template_body = {"messages": payload["messages"]}
         if "chat_template_kwargs" in payload:
             template_body["chat_template_kwargs"] = payload["chat_template_kwargs"]
@@ -716,8 +1024,6 @@ class Scheduler:
             template_body["response_format"] = payload["response_format"]
         reserve = 0
         if isinstance(config, StrataProfile):
-            if model_id != config.model_alias:
-                raise ValueError("Strata model identity differs from configured model")
             if multimodal:
                 from .multimodal import ninfer_count_body
                 ninfer_count_body(payload)  # validate bounded local image inputs
@@ -783,9 +1089,11 @@ class Scheduler:
             info["structured_output"] = structured
         return info
 
-    def release_workflow(self):
+    def release_workflow(self, profile=None):
         with self.gpu:
             if self.lease_owner != "workflow":
+                return False
+            if profile is not None and (not self._instance or self._instance["profile"] != profile):
                 return False
             self.release()
             return True
@@ -795,32 +1103,22 @@ class Scheduler:
         from .backend import BackendError, _chat_response_from_choice
         from .multimodal import has_media
         config = self.engine.prepare(self.profiles[profile])
-        with self.gpu:
-            if self.blocked:
-                raise RuntimeError("GPU lease quarantined")
-            if self.lease_owner and (self.lease_owner != "workflow"
-                                     or not self.engine.is_running_for(config)):
-                self.release()
-            if not self.engine.is_running_for(config):
-                self.release_models()
-            self.lease_owner = "workflow"
-            self.gpu.pin()
-            self.journal.meta("lease", {"owner": "workflow", "identity":
-                self.engine.identity(process_identity, boot_id)
-                if self.engine.is_running_for(config) else {"boot_id": boot_id()}})
-
-            def identity(value):
-                self.journal.meta("lease", {"owner": "workflow", "identity": value})
-
+        external = not getattr(config, "managed", True)
+        remote = external and config.resource_group == "remote"
+        with (nullcontext() if remote else self.gpu):
             active = False
             submitted = False
+            backend = None
+            self._activity = (profile, "starting")
             try:
-                backend = self.engine.start(config, wait_seconds=config.startup_timeout_seconds,
-                    timeout_seconds=3600, lease_owner="workflow", retain_on_timeout=True,
-                    validate_custom_options=True, on_identity=identity,
-                    on_spawn=lambda pid: identity(process_identity(pid) or {"pid": pid, "boot_id": boot_id()}),
-                    **({"gate_fd": self.gpu.file.fileno()} if isinstance(config, StrataProfile) else {}))
-                identity(self.engine.identity(process_identity, boot_id))
+                if self.blocked and not remote:
+                    raise RuntimeError("GPU lease quarantined")
+                if external:
+                    if not remote:
+                        self.release()
+                    backend = self.engine.external.backend(config)
+                else:
+                    backend, lease_owner = self._start_managed(profile, config, "workflow", "workflow")
                 body = {k: v for k, v in settings.items() if k in {
                     "temperature", "max_tokens", "top_p", "top_k", "min_p", "presence_penalty",
                     "repeat_penalty", "seed", "response_format", "structured_output_mode", "chat_template_kwargs"}}
@@ -830,143 +1128,133 @@ class Scheduler:
                 if settings.get("enable_thinking") is not None:
                     body["chat_template_kwargs"] = {**body.get("chat_template_kwargs", {}),
                         "enable_thinking": bool(settings["enable_thinking"])}
-                self.engine.begin_request("workflow")
-                active = True
+                if not external:
+                    self.engine.begin_request(lease_owner)
+                    active = True
+                self._activity = (profile, "busy")
                 original_body = body
                 prepared = []
-                info = self.preflight(backend, body, multimodal=has_media(messages), prepared=prepared)
+                info = self.preflight(backend, body, multimodal=has_media(messages), prepared=prepared,
+                                      config=config if external else None)
                 body = prepared[0]
-                info.update(self.engine.snapshot(profile, self.engine.identity(process_identity, boot_id)))
+                if external:
+                    info.update(self.engine.snapshot(profile, None, config=config))
+                else:
+                    self._mark_resident()
+                    info.update(self.engine.snapshot(profile, self._instance["identity"]))
                 self.journal.meta("model", info)
                 body.update(model=info["model_id"], stream=False)
                 submitted = True
                 r = backend._session.post(backend.server_url + "/v1/chat/completions", json=body,
-                                          timeout=backend.timeout_seconds)
+                                          timeout=backend.timeout_seconds, allow_redirects=False)
                 if not r.ok:
                     raise BackendError(f"Managed chat HTTP {r.status_code}: {r.text[:800]}")
                 data = r.json()
                 if not isinstance(data, dict) or not data.get("choices"):
                     raise BackendError("Invalid managed chat response")
+                self._validate_response_model(config, data)
                 validate_response(original_body, data, info.get("engine", "unknown"))
                 return _chat_response_from_choice(data["choices"][0])
             except StructuredOutputError as exc:
                 raise BackendError(str(exc)) from exc
             except (requests.RequestException, ServerStartupTimeout):
-                self.blocked = True
+                if not external:
+                    self.blocked = True
                 raise
             except (ValueError, TypeError) as exc:
-                if submitted:
+                if submitted and not external:
                     self.blocked = True
                 raise BackendError(str(exc)) from exc
             finally:
-                if active and not self.blocked:
-                    self.engine.end_request("workflow")
-                elif not active and not self.blocked and self.engine.no_instance_created():
-                    self.lease_owner = None
-                    self.journal.meta("lease", None)
-                    self.gpu.unpin()
-                self.last_used = time.monotonic()
+                if isinstance(backend, ServerBackend):
+                    backend._session.close()
+                if not external:
+                    if active and not self.blocked:
+                        self.engine.end_request(lease_owner)
+                    elif not active:
+                        self._handle_start_failure(profile)
+                    self.last_used = time.monotonic()
+                self._activity = None
+
+    @staticmethod
+    def _validate_response_model(config, response):
+        if isinstance(config, ServiceProfile) and response.get("model", config.model_alias) != config.model_alias:
+            raise ValueError("Response model identity differs from the configured alias")
 
     def run(self, rid):
-        with self.gpu:
+        remote = self.job_resource_group(rid) == "remote"
+        with (nullcontext() if remote else self.gpu):
             with self.lock:
                 record = self.journal.get(rid)
-                if record["state"] in TERMINAL:
+                terminal = OP_TERMINAL if record.get("operation") else TERMINAL
+                if record["state"] in terminal:
                     return record
                 if record["state"] != "queued" or rid not in self.payloads:
                     raise RuntimeError("request is not eligible for execution")
                 owner, profile, payload = self.payloads.pop(rid)
                 self.journal.update(rid, state="starting")
-            lease_owner = "api:" + owner
+                if record.get("operation"):
+                    self._active_operation = (rid, owner, profile, payload)
+            if record.get("operation"):
+                return self.run_operation(rid, owner, profile, payload, record)
+
+            original_config = self.profiles[profile]
+            external = not getattr(original_config, "managed", True)
             active = False
+            verified = False
+            backend = None
+            self._activity = (profile, "starting")
             try:
-                if self.blocked:
+                if self.blocked and not remote:
                     raise RuntimeError("GPU lease quarantined")
-                original_config = self.profiles[profile]
                 config = self.engine.prepare(original_config)
-                if self.lease_owner and (
-                    self.lease_owner != lease_owner or not self.engine.is_running_for(config)
-                ):
-                    self.release()
-                if not self.engine.is_running_for(config):
-                    self.release_models()
-                self.lease_owner = lease_owner
-                self.gpu.pin()
-                # Write BEFORE spawn: a crash in the spawn window is quarantined.
-                prior_identity = (
-                    self.engine.identity(process_identity, boot_id)
-                    if self.engine.is_running_for(config)
-                    else None
-                )
-                self.journal.meta(
-                    "lease",
-                    {
-                        "owner": owner,
-                        "request_id": rid,
-                        "identity": prior_identity or {"boot_id": boot_id()},
-                    },
-                )
-
-                def spawned(pid):
-                    self.journal.update(rid, pid=pid)
-                    self.journal.meta(
-                        "lease",
-                        {
-                            "owner": owner,
-                            "request_id": rid,
-                            "identity": process_identity(pid) or {"pid": pid, "boot_id": boot_id()},
-                        },
-                    )
-
-                def identified(identity):
-                    self.journal.update(rid, instance=identity, pid=identity.get("pid"))
-                    self.journal.meta("lease", {
-                        "owner": owner, "request_id": rid, "identity": identity,
-                    })
-
-                budget = gpu_budget()
-                self.journal.update(rid, gpu_budget=budget)
                 from .multimodal import has_media
-                backend = self.engine.start(
-                    config,
-                    wait_seconds=getattr(original_config, "startup_timeout_seconds", 600),
-                    retain_on_timeout=True,
-                    validate_custom_options=True,
-                    timeout_seconds=3600,
-                    lease_owner=lease_owner,
-                    on_spawn=spawned,
-                    on_identity=identified,
-                    **({"gate_fd": self.gpu.file.fileno(), "count_only": bool(record.get("count_only")) and not has_media(payload["messages"])} if isinstance(config, StrataProfile) else {}),
-                )
-                pid = self.engine.status()["pid"]
-                identity = self.engine.identity(process_identity, boot_id)
-                self.journal.meta(
-                    "lease",
-                    {
-                        "owner": owner,
-                        "request_id": rid,
-                        "identity": identity,
-                    },
-                )
+                lazy_count = (isinstance(config, StrataProfile) and bool(record.get("count_only"))
+                              and not has_media(payload["messages"]))
+                if external:
+                    if not remote:
+                        self.release()
+                    backend = self.engine.external.backend(config)
+                    identity = None
+                    pid = None
+                else:
+                    self.journal.update(rid, gpu_budget=gpu_budget())
+                    backend, lease_owner = self._start_managed(
+                        profile, config, "api:" + owner, owner, rid,
+                        count_only=lazy_count,
+                    )
+                    identity = self._instance["identity"]
+                    pid = identity.get("pid")
                 if self.journal.get(rid)["cancel_requested"]:
                     raise CancelledBeforeInference()
-                self.engine.begin_request(lease_owner)
-                active = True
-                snapshot = self.engine.snapshot(profile, identity)
+                if not external:
+                    self.engine.begin_request(lease_owner)
+                    active = True
+                self._activity = (profile, "busy")
+                snapshot = (self.engine.snapshot(profile, identity, config=config) if external
+                            else self.engine.snapshot(profile, identity))
                 self.journal.update(rid, state="running", pid=pid, runtime=snapshot)
 
                 def preflight(info):
+                    nonlocal verified
                     if self.journal.get(rid)["cancel_requested"]:
                         raise CancelledBeforeInference()
+                    if not external:
+                        if not lazy_count:
+                            self._mark_resident()
+                        elif self._instance["phase"] != "resident":
+                            self._instance = {**self._instance, "phase": "stopped"}
+                    verified = True
                     info.update(snapshot)
                     self.journal.update(rid, model=info)
                     self.journal.meta("model", info)
 
                 if record.get("count_only"):
-                    info = self.preflight(backend, payload, multimodal=has_media(payload["messages"]), count_only=True)
+                    info = self.preflight(backend, payload, multimodal=has_media(payload["messages"]),
+                                          count_only=True, **({"config": config} if external else {}))
                     preflight(info)
                     return self.journal.update(rid, state="completed", result=info, model=info)
-                response, info = self.infer(backend, payload, preflight)
+                response, info = self.infer(backend, payload, preflight, **({"config": config} if external else {}))
                 # Raw response belongs only to the authenticated result endpoint,
                 # never to logs, ComfyUI history or websocket messages.
                 try:
@@ -991,6 +1279,7 @@ class Scheduler:
                         error={"kind": "invalid_response", "body": raw},
                     )
                 try:
+                    self._validate_response_model(config, raw)
                     validate_response(payload, raw, snapshot["engine"])
                 except StructuredOutputError as exc:
                     return self.journal.update(rid, state="failed", model=info,
@@ -1017,29 +1306,33 @@ class Scheduler:
             except (CapabilityError, StructuredOutputError) as exc:
                 return self.journal.update(rid, state="failed", error=exc.detail)
             except requests.RequestException as exc:
-                self.blocked = True
+                if not external:
+                    self.blocked = True
                 return self.journal.update(
                     rid,
                     state="result_unknown",
                     error={
                         "kind": type(exc).__name__,
-                        "message": "Transport failed; not replayed; GPU lease retained",
+                        "message": "Transport failed; not replayed" + ("" if external else "; GPU lease retained"),
                         "detail": str(exc),
                     },
                 )
             except Exception as exc:
-                # Failures before HTTP generation have no uncertain inference.
-                if not active and not self.blocked and self.engine.no_instance_created():
-                    self.lease_owner = None
-                    self.journal.meta("lease", None)
-                    self.gpu.unpin()
+                if not external and not active:
+                    self._handle_start_failure(profile)
                 return self.journal.update(
                     rid, state="failed", error={"kind": type(exc).__name__, "message": str(exc)}
                 )
             finally:
+                if isinstance(backend, ServerBackend):
+                    backend._session.close()
                 if active and not self.blocked:
                     self.engine.end_request(lease_owner)
-                self.last_used = time.monotonic()
+                    if not verified and self._instance and self._instance["phase"] == "loading":
+                        self._instance = {**self._instance, "phase": "unknown"}
+                if not external:
+                    self.last_used = time.monotonic()
+                self._activity = None
 
 
 def gpu_budget():
@@ -1121,6 +1414,15 @@ def authorize(request, allow_local_ui=False):
     return "local"
 
 
+def authorize_management(request):
+    token = os.environ.get("LWB_ADMIN_TOKEN", "")
+    supplied = request.headers.get("Authorization", "")
+    if (request.headers.get("Origin") or not token
+            or not secrets.compare_digest(supplied.encode(), ("Bearer " + token).encode())):
+        raise PermissionError("service management token required")
+    return "management"
+
+
 def guard_executor(scheduler, original):
     def guarded(executor, prompt, *args, **kwargs):
         rid = None
@@ -1128,6 +1430,9 @@ def guard_executor(scheduler, original):
         if len(jobs) == 1:
             rid = jobs[0].get("inputs", {}).get("request_id")
         try:
+            if rid and len(prompt) == 1 and hasattr(scheduler, "job_resource_group"):
+                if scheduler.job_resource_group(rid) == "remote":
+                    return original(executor, prompt, *args, **kwargs)
             if hasattr(scheduler, "wait_for_gpu"):
                 if not scheduler.wait_for_gpu(rid, args[0] if args else kwargs.get("prompt_id")):
                     executor.success = False
@@ -1162,13 +1467,14 @@ def guard_executor(scheduler, original):
             if rid:
                 try:
                     record = scheduler.journal.get(rid)
-                    if record["state"] in {"queued", "waiting_for_gpu"}:
+                    if record["state"] in {"queued", "waiting_for_gpu", "waiting_resource"}:
                         scheduler.payloads.pop(rid, None)
                         scheduler.journal.update(
                             rid, state="failed", error={"kind": "node_not_executed"}
                         )
-                    elif record["state"] in {"starting", "running"}:
-                        scheduler.blocked = bool(scheduler.journal.meta("lease"))
+                    elif record["state"] in {"starting", "running", "loading", "unloading"}:
+                        if not hasattr(scheduler, "job_resource_group") or scheduler.job_resource_group(rid) != "remote":
+                            scheduler.blocked = bool(scheduler.journal.meta("lease"))
                         scheduler.journal.update(
                             rid, state="result_unknown", error={"kind": "node_execution_lost"}
                         )
@@ -1238,6 +1544,7 @@ def create_lifecycle_middleware():
 def install():
     """Fail closed if the expected native-worker integration cannot be installed."""
     global SCHEDULER
+    import asyncio
     import execution
     from server import PromptServer
     from aiohttp import web
@@ -1269,6 +1576,7 @@ def install():
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     state_dir.chmod(0o700)
     from .nodes import _release_comfy_model_cache
+    from .catalog import Catalog
 
     def release_models():
         if not _release_comfy_model_cache():
@@ -1281,38 +1589,19 @@ def install():
     )
     SCHEDULER.queue = instance.prompt_queue
     SCHEDULER.install_queue_fairness()
+    SCHEDULER.catalog = Catalog(SCHEDULER)
     execution.PromptExecutor.execute = guard_executor(SCHEDULER, original)
 
     async def dispatch(request):
         try:
             owner = authorize(request)
             rid = request.match_info.get("request_id")
+            if rid and rid.startswith("@"):
+                raise KeyError(rid)
             if request.method == "GET":
                 if rid:
                     return web.json_response(SCHEDULER.journal.get(rid, owner))
-                return web.json_response(
-                    {
-                        "profiles": list(SCHEDULER.profiles),
-                        "profile_details": {name: {
-                            "engine": getattr(config, "engine", "llama.cpp"),
-                            "logical_context": config.context_size,
-                            "reserved_tokens": 8 if isinstance(config, StrataProfile) else 0,
-                            "structured_output": {"constrained_decoding": not isinstance(config, StrataProfile), "post_validate": True},
-                            "vision": isinstance(config, (NInferProfile, StrataProfile)),
-                            "token_counting": True,
-                            "config_fingerprint": fingerprint(EngineManager.prepare(config)),
-                            "measurement_source": "administrator_configuration",
-                        } for name, config in SCHEDULER.profiles.items()},
-                        "worker_pid": os.getpid(),
-                        "model": SCHEDULER.journal.meta("model"),
-                        "gpu": {"blocked": SCHEDULER.blocked, "waiting": SCHEDULER.gpu_wait},
-                        "policy": {
-                            "max_text_batch_when_images_wait": 1,
-                            "idle_seconds": SCHEDULER.idle_seconds,
-                            "cancel_running": "drain_in_flight",
-                        },
-                    }
-                )
+                return web.json_response(SCHEDULER.catalog.status())
             if rid:
                 return web.json_response(SCHEDULER.cancel(owner, rid))
             body = await request.json()
@@ -1332,7 +1621,6 @@ def install():
             raise web.HTTPBadRequest(text=str(exc))
 
     async def count_tokens(request):
-        import asyncio
         try:
             owner = authorize(request)
             body = await request.json()
@@ -1358,9 +1646,57 @@ def install():
         except PermissionError:
             raise web.HTTPForbidden(text="authentication required")
         # Never wait on the GPU mutex from the event loop.
-        import asyncio
-
         return web.json_response(await asyncio.to_thread(SCHEDULER.reconcile))
+
+    async def discovery(request):
+        try:
+            try:
+                authorize(request)
+            except PermissionError:
+                authorize_management(request)
+            profile = request.match_info.get("profile_id")
+            catalog = SCHEDULER.catalog
+            payload = catalog.detail(profile) if profile is not None else {"profiles": catalog.profiles()}
+            return web.json_response(payload)
+        except PermissionError:
+            raise web.HTTPForbidden(text="authentication required")
+        except KeyError:
+            raise web.HTTPNotFound(text="unknown profile")
+
+    async def lifecycle(request):
+        try:
+            owner = authorize_management(request)
+            operation_id = request.match_info.get("operation_id")
+            if operation_id is not None:
+                return web.json_response(SCHEDULER.operation(owner, operation_id))
+            action = request.path.rsplit("/", 1)[-1]
+            profile = request.match_info["profile_id"]
+            body = await request.json() if request.can_read_body else {}
+            fields = {"request_id", "wait"} | ({"mode"} if action == "unload" else set())
+            if not isinstance(body, dict) or set(body) - fields:
+                raise ValueError("Unsupported lifecycle fields")
+            wait = body.get("wait", False)
+            mode = body.get("mode", "when_idle") if action == "unload" else None
+            if type(wait) is not bool or (action == "unload" and mode not in ("if_idle", "when_idle")):
+                raise ValueError("wait must be boolean and unload mode must be if_idle or when_idle")
+            result = SCHEDULER.submit_operation(owner, profile, action, body.get("request_id"), mode)
+            if wait:
+                deadline = time.monotonic() + 30
+                while result["state"] not in OP_TERMINAL and time.monotonic() < deadline:
+                    await asyncio.sleep(0.25)
+                    result = SCHEDULER.operation(owner, result["operation_id"])
+            status = 200 if result["state"] in OP_TERMINAL else 202
+            return web.json_response(result, status=status, headers={
+                "Location": f"/lwb/v1/operations/{result['operation_id']}",
+            })
+        except PermissionError:
+            raise web.HTTPForbidden(text="service management token required")
+        except KeyError:
+            raise web.HTTPNotFound(text="unknown profile or operation")
+        except LifecycleConflict as exc:
+            raise web.HTTPConflict(text=str(exc))
+        except (ValueError, TypeError) as exc:
+            raise web.HTTPBadRequest(text=str(exc))
 
     instance.app.middlewares.append(protect_lifecycle)
 
@@ -1370,6 +1706,11 @@ def install():
     instance.routes.get("/lwb/v1/requests/{request_id}")(dispatch)
     instance.routes.post("/lwb/v1/requests/{request_id}/cancel")(dispatch)
     instance.routes.post("/lwb/v1/reconcile")(reconcile)
+    instance.routes.get("/lwb/v1/profiles")(discovery)
+    instance.routes.get("/lwb/v1/profiles/{profile_id}")(discovery)
+    instance.routes.post("/lwb/v1/profiles/{profile_id}/load")(lifecycle)
+    instance.routes.post("/lwb/v1/profiles/{profile_id}/unload")(lifecycle)
+    instance.routes.get("/lwb/v1/operations/{operation_id}")(lifecycle)
 
     def idle():
         while True:
@@ -1381,6 +1722,16 @@ def install():
                 SCHEDULER.blocked = True
 
     threading.Thread(target=idle, name="lwb-idle-release", daemon=True).start()
+
+    def observe():
+        while True:
+            time.sleep(1)
+            try:
+                SCHEDULER.refresh_runtime()
+            except Exception:
+                logging.warning("[Llama Workbench] Runtime observation failed")
+
+    threading.Thread(target=observe, name="lwb-observe-runtime", daemon=True).start()
     logging.info(
         "[Llama Workbench] /lwb/v1 routes registered; %d administrator profiles; GPU quarantined=%s",
         len(SCHEDULER.profiles),
